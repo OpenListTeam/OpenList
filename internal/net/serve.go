@@ -108,12 +108,11 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request, name string, modTime time
 	ctx := r.Context()
 	switch {
 	case len(ranges) == 0:
-		reader, err := openRange(ctx, rangeReader, http_range.Range{Length: -1})
+		sendContent, err = openRange(ctx, rangeReader, http_range.Range{Length: -1})
 		if err != nil {
 			writeRangeOpenError(w, err)
 			return nil
 		}
-		sendContent = reader
 	case len(ranges) == 1:
 		// RFC 7233, Section 4.1:
 		// "If a single part is being transferred, the server
@@ -198,10 +197,9 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request, name string, modTime time
 func writeRangeOpenError(w http.ResponseWriter, err error) {
 	code := http.StatusInternalServerError
 	var statusCode HttpStatusCodeError
-	switch {
-	case errors.As(err, &statusCode):
+	if errors.As(err, &statusCode) {
 		code = int(statusCode)
-	case errors.Is(err, errs.TemporaryCapacity):
+	} else if errors.Is(err, errs.TemporaryCapacity) {
 		w.Header().Set("Retry-After", "1")
 		code = http.StatusServiceUnavailable
 	}
