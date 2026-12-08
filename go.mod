@@ -2,7 +2,7 @@ module github.com/OpenListTeam/OpenList/v4
 
 go 1.26.10
 
-toolchain go1.27.3
+toolchain go1.27.4
 
 require (
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.1
