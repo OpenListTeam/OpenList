@@ -21,7 +21,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
 
       - name: Go test
         run: go test ./internal/db/... ./internal/transcode/... ./internal/media/... ./internal/fs/... ./server/handles/... ./server/common/... ./pkg/torrent/...
@@ -49,7 +49,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
 
       - name: Setup web
         run: bash build.sh dev web
