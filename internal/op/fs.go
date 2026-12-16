@@ -388,6 +388,9 @@ func MakeDir(ctx context.Context, storage driver.Driver, path string) error {
 		if err != nil && !errs.IsObjectAlreadyExists(err) {
 			return nil, errors.WithStack(err)
 		}
+		// a listing already under way may have missed the new dir: whoever looks
+		// for it from now on gets one of their own
+		listG.Forget(Key(storage, utils.FixAndCleanPath(parentPath)))
 		if storage.Config().NoCache {
 			return nil, nil
 		}
@@ -517,15 +520,19 @@ func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string)
 	}
 
 	dirKey := Key(storage, stdpath.Dir(srcPath))
-	if !srcRawObj.IsDir() {
-		Cache.linkCache.DeleteKey(stdpath.Join(dirKey, oldName))
-		Cache.linkCache.DeleteKey(stdpath.Join(dirKey, dstName))
+	for _, name := range []string{oldName, dstName} {
+		key := stdpath.Join(dirKey, name)
+		if !srcRawObj.IsDir() {
+			Cache.linkCache.DeleteKey(key)
+			continue
+		}
+		// whatever is cached below either name is about another folder now,
+		// also when the listing of the folder above is not cached
+		Cache.deleteDirectoryTree(key)
+		Cache.linkCache.DeletePrefix(key + "/")
 	}
 	if !storage.Config().NoCache {
 		if cache, exist := Cache.dirCache.Get(dirKey); exist {
-			if srcRawObj.IsDir() {
-				Cache.deleteDirectoryTree(stdpath.Join(dirKey, oldName))
-			}
 			if newObj == nil {
 				newObj = &model.ObjWrapMask{Obj: &model.ObjWrapName{Name: dstName, Obj: srcObj}, Mask: model.Temp}
 			}

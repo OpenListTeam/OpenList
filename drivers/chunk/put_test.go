@@ -26,6 +26,8 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
+	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
@@ -431,6 +433,96 @@ func TestChunkKeepsUnrestorableBackup(t *testing.T) {
 	}
 	if left := stagingLeftovers(t, root); len(left) != 0 {
 		t.Fatalf("staging left behind: %v", left)
+	}
+}
+
+// An overwrite only ever touches the file: whatever else the user keeps in its
+// chunk folder stays, and so does the previous version until a part of it is
+// replaced. What an upload written in place leaves half done is removed.
+func TestChunkOverwriteTouchesOnlyTheFile(t *testing.T) {
+	old := content(1500, 'o')
+	for _, tc := range []struct {
+		name, remote string
+		size         int
+		failAt       int
+		want         byte // the version the chunk folder holds afterwards, 0 for none
+	}{
+		{name: "moved into place", remote: "Local", size: 2500, want: 'n'},
+		{name: "small file stored whole", remote: "Local", size: 100, want: 'o'},
+		{name: "in place", remote: noFolderRenameDriver, size: 2500, want: 'n'},
+		{name: "in place, failed halfway", remote: noFolderRenameDriver, size: 2500, failAt: 1500},
+		{name: "in place, first part cut short", remote: noFolderRenameDriver, size: 2500, failAt: 500},
+		{name: "in place, no part went in", remote: noRenameDriver, size: 2500, failAt: 500, want: 'o'},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, root := newChunkStorageOver(t, tc.remote, `"chunk_large_file_only":true,"store_hash":true`)
+			putHashed(t, d, "foo", old)
+			mine := []string{"notes.txt", "hash_notes.txt", "7/notes.txt"}
+			for _, name := range mine {
+				p := filepath.Join(root, "[openlist_chunk]foo", name)
+				if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, nil, 0o644)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := &testReader{data: content(tc.size, 'n'), failAt: tc.failAt}
+			if tc.failAt > 0 {
+				r.failErr = errors.New("client went away")
+			}
+			hash := utils.NewHashInfo(utils.MD5, utils.HashData(utils.MD5, r.data))
+			if err := op.Put(context.Background(), d, "/", &stream.FileStream{
+				Obj:    &model.Object{Name: "foo", Size: int64(tc.size), Modified: time.Now(), HashInfo: hash},
+				Reader: r,
+			}, nil); !errors.Is(err, r.failErr) {
+				t.Fatalf("upload = %v, want %v", err, r.failErr)
+			}
+			want := map[byte][]byte{'n': content(tc.size, 'n'), 'o': old}[tc.want]
+			if got := readChunked(t, root, "foo"); !bytes.Equal(got, want) {
+				t.Errorf("the chunk folder holds %d bytes, want %d of version %q", len(got), len(want), tc.want)
+			}
+			for _, name := range mine {
+				if kept, _ := filepath.Glob(filepath.Join(root, "*", name)); len(kept) != 1 {
+					t.Errorf("the user's %s is gone", name)
+				}
+			}
+			if left := stagingLeftovers(t, root); len(left) != 0 {
+				t.Errorf("staging left behind: %v", left)
+			}
+		})
+	}
+}
+
+// Once an overwrite succeeded the new version is served, although somebody
+// still reads the previous one: neither the cached listing of its parts nor, on
+// a remote without one, their cached links outlive it.
+func TestChunkServesTheNewVersionAfterAnOverwrite(t *testing.T) {
+	for _, name := range []string{cachedDriver, "Local"} {
+		t.Run(name, func(t *testing.T) {
+			d, _ := newChunkStorageOver(t, name, "")
+			remote, err := op.GetStorageByMountPath(d.(*Chunk).RemotePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			remote.GetStorage().CacheExpiration = 30
+			ctx := context.Background()
+			for _, version := range [][]byte{content(1500, 'a'), content(3500, 'b')} {
+				if err := putFile(ctx, d, "f.bin", bytes.NewReader(version), int64(len(version))); err != nil {
+					t.Fatal(err)
+				}
+				link, obj, err := op.Link(ctx, d, "/f.bin", model.LinkArgs{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer link.Close()
+				body, err := link.RangeReader.RangeRead(ctx, http_range.Range{Length: obj.GetSize()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer body.Close()
+				if got, err := io.ReadAll(body); err != nil || !bytes.Equal(got, version) {
+					t.Fatalf("read %d bytes (%v), want the %d of the version just uploaded", len(got), err, len(version))
+				}
+			}
+		})
 	}
 }
 

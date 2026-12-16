@@ -2,6 +2,7 @@ package op
 
 import (
 	stdpath "path"
+	"slices"
 	"sync"
 	"time"
 
@@ -45,7 +46,10 @@ func (cm *CacheManager) DeleteDirectoryTree(storage driver.Driver, dirPath strin
 }
 func (cm *CacheManager) deleteDirectoryTree(key string) {
 	if dirCache, exists := cm.dirCache.Pop(key); exists {
-		for _, obj := range dirCache.objs {
+		dirCache.mu.RLock()
+		objs := slices.Clone(dirCache.objs)
+		dirCache.mu.RUnlock()
+		for _, obj := range objs {
 			if obj.IsDir() {
 				cm.deleteDirectoryTree(stdpath.Join(key, obj.GetName()))
 			} else {
@@ -75,10 +79,11 @@ func (cm *CacheManager) removeDirectoryObject(storage driver.Driver, dirPath str
 	if storage.Config().NoCache {
 		return
 	}
+	if obj.IsDir() {
+		// also when the listing of dirPath itself is not cached
+		cm.deleteDirectoryTree(stdpath.Join(key, obj.GetName()))
+	}
 	if cache, exist := cm.dirCache.Get(key); exist {
-		if obj.IsDir() {
-			cm.deleteDirectoryTree(stdpath.Join(key, obj.GetName()))
-		}
 		cache.RemoveObject(obj.GetName())
 	}
 }

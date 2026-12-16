@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	stdpath "path"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
@@ -89,9 +91,9 @@ func (d *Chunk) stage(ctx context.Context, remoteStorage driver.Driver, parent s
 // putInPlace writes the parts of file straight into its chunk folder, on a
 // remote that cannot move a staging folder into place. Uploads of the file
 // take turns, so nothing else writes the folder meanwhile. A failed upload
-// removes the folder: some parts of the previous version may be replaced by
-// then, and what is left must list neither as a mix of both versions nor as
-// the start of the new one. A successful one removes what is left of the
+// leaves the previous version if it has not touched it yet, and removes the
+// file otherwise: what is left must list neither as a mix of both versions nor
+// as the start of the new one. A successful one removes what is left of the
 // previous version.
 func (d *Chunk) putInPlace(ctx context.Context, remoteStorage driver.Driver, parent, name string, file model.FileStreamer, up driver.UpdateProgress) error {
 	dir := stdpath.Join(parent, name)
@@ -100,14 +102,38 @@ func (d *Chunk) putInPlace(ctx context.Context, remoteStorage driver.Driver, par
 		return err
 	}
 	defer unlock()
-	if _, err := d.previousChunked(ctx, remoteStorage, parent, name); err != nil {
+	previous, err := d.previousChunked(ctx, remoteStorage, parent, name)
+	if err != nil {
 		return err
 	}
-	if err := d.putParts(ctx, remoteStorage, dir, file, up); err != nil {
-		_ = op.Remove(context.WithoutCancel(ctx), remoteStorage, dir)
+	began := time.Now().Truncate(time.Second) // some remotes tell no time closer than that
+	if written, err := d.putParts(ctx, remoteStorage, dir, file, up); err != nil {
+		rctx := context.WithoutCancel(ctx)
+		if previous != nil && written == 0 {
+			// the first part failed: that may still have cut its file short, or
+			// stored it and lost the answer. Remove nothing without knowing
+			if now, lerr := op.ListFresh(rctx, remoteStorage, dir); lerr != nil || d.untouched(previous, now, began) {
+				return err
+			}
+		}
+		_ = d.discard(rctx, remoteStorage, dir)
 		return err
 	}
 	return d.dropStale(ctx, remoteStorage, dir, file)
+}
+
+// untouched reports whether the first part a chunk folder holds now is the one
+// it held before an upload into it began. With an ID it may show another time,
+// as some remotes just tell it roughly (Lanzou), but not one since then: others
+// keep the ID of a file that is written again.
+func (d *Chunk) untouched(before, now []model.Obj, began time.Time) bool {
+	first := func(objs []model.Obj) []model.Obj {
+		return slices.DeleteFunc(slices.Clone(objs), func(o model.Obj) bool { return o.GetName() != d.getPartName(0) })
+	}
+	return slices.EqualFunc(first(before), first(now), func(p, o model.Obj) bool {
+		return o.GetSize() == p.GetSize() && o.GetID() == p.GetID() &&
+			(o.ModTime().Equal(p.ModTime()) || o.GetID() != "" && o.ModTime().Before(began))
+	})
 }
 
 // dropStale removes what a previous version left in the chunk folder dir that
@@ -127,16 +153,8 @@ func (d *Chunk) dropStale(ctx context.Context, remoteStorage driver.Driver, dir 
 		}
 	}
 	for _, o := range objs {
-		if o.IsDir() {
-			continue
-		}
-		var stale bool
-		if strings.HasPrefix(o.GetName(), "hash_") {
-			stale = !markers[o.GetName()]
-		} else if idx, err := strconv.Atoi(strings.TrimSuffix(o.GetName(), d.CustomExt)); err == nil {
-			stale = idx >= parts
-		}
-		if !stale {
+		idx, isPart := d.partIndex(o)
+		if !(isPart && idx >= parts) && !(d.isMarker(o) && !markers[o.GetName()]) {
 			continue
 		}
 		if err := op.Remove(rctx, remoteStorage, stdpath.Join(dir, o.GetName())); err != nil {
@@ -144,6 +162,49 @@ func (d *Chunk) dropStale(ctx context.Context, remoteStorage driver.Driver, dir 
 		}
 	}
 	return nil
+}
+
+// discard removes the chunked file stored in the folder dir. The folder goes
+// with it, unless it also holds something of the user's: then only the parts
+// and hash markers go. System files such as .DS_Store do not count.
+func (d *Chunk) discard(ctx context.Context, remoteStorage driver.Driver, dir string) error {
+	objs, err := op.ListFresh(ctx, remoteStorage, dir)
+	if err != nil {
+		return err
+	}
+	var own []string
+	shared := false
+	for _, o := range objs {
+		if _, isPart := d.partIndex(o); isPart || d.isMarker(o) {
+			own = append(own, o.GetName())
+		} else if !utils.IsSystemFile(o.GetName()) {
+			shared = true
+		}
+	}
+	if !shared {
+		return op.Remove(ctx, remoteStorage, dir)
+	}
+	utils.Log.Infof("[chunk] removed only the parts in %s, as it holds other files too", dir)
+	for _, name := range own {
+		if err := op.Remove(ctx, remoteStorage, stdpath.Join(dir, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// partIndex tells which part o, found in a chunk folder, is, if it is one.
+func (d *Chunk) partIndex(o model.Obj) (int, bool) {
+	idx, err := strconv.Atoi(strings.TrimSuffix(o.GetName(), d.CustomExt))
+	return idx, err == nil && idx >= 0 && !o.IsDir()
+}
+
+// isMarker reports whether List takes o for a hash marker.
+func (d *Chunk) isMarker(o model.Obj) bool {
+	after, ok := strings.CutPrefix(o.GetName(), "hash_")
+	typ, _, valued := strings.Cut(strings.TrimSuffix(after, d.CustomExt), "_")
+	_, known := utils.GetHashByName(typ)
+	return ok && valued && known && !o.IsDir()
 }
 
 // backupName names the previous version of name while its replacement moves
@@ -160,12 +221,13 @@ func backupName(name string) string {
 	return name + suffix
 }
 
-// lookup returns what dir on the remote holds as name now, or nil. A remote
-// that finds objects by path itself is asked as well: it may take another
-// name for this one, such as one differing only in case.
+// lookup returns what dir on the remote holds as name now, or nil, with an
+// error if dir is not found. A remote that finds objects by path itself is
+// asked as well: it may take another name for this one, such as one differing
+// only in case.
 func lookup(ctx context.Context, remoteStorage driver.Driver, dir, name string) (model.Obj, error) {
 	objs, err := op.ListFresh(ctx, remoteStorage, dir)
-	if err != nil {
+	if err != nil && !errs.IsObjectNotFound(err) {
 		return nil, err
 	}
 	for _, obj := range objs {
@@ -178,7 +240,7 @@ func lookup(ctx context.Context, remoteStorage driver.Driver, dir, name string) 
 			return obj, nil
 		}
 	}
-	return nil, nil
+	return nil, err
 }
 
 func present(ctx context.Context, remoteStorage driver.Driver, dir, name string) (bool, error) {
@@ -186,57 +248,46 @@ func present(ctx context.Context, remoteStorage driver.Driver, dir, name string)
 	return obj != nil, err
 }
 
-// isChunkedFile reports whether obj, found at path on the remote, is a folder
-// that List shows as a chunked file: part 0 and every part before the last one
-// present. Any other entry of that name belongs to the user.
-func (d *Chunk) isChunkedFile(ctx context.Context, remoteStorage driver.Driver, obj model.Obj, path string) (bool, error) {
-	if !obj.IsDir() {
-		return false, nil
-	}
-	objs, err := op.ListFresh(ctx, remoteStorage, path)
-	if err != nil {
-		return false, err
-	}
+// isChunkedFile reports whether a folder holding objs is one that List shows as
+// a chunked file: part 0 and every part before the last one present.
+func (d *Chunk) isChunkedFile(objs []model.Obj) bool {
 	sizes := make(map[int]int64)
 	last := -1
 	for _, o := range objs {
-		if o.IsDir() || strings.HasPrefix(o.GetName(), "hash_") {
-			continue
+		if idx, ok := d.partIndex(o); ok {
+			sizes[idx] = o.GetSize()
+			last = max(last, idx)
 		}
-		idx, err := strconv.Atoi(strings.TrimSuffix(o.GetName(), d.CustomExt))
-		if err != nil || idx < 0 {
-			continue
-		}
-		sizes[idx] = o.GetSize()
-		last = max(last, idx)
 	}
 	if _, ok := sizes[0]; !ok {
-		return false, nil
+		return false
 	}
 	for i := 1; i < last; i++ {
 		if sizes[i] == 0 {
-			return false, nil
+			return false
 		}
 	}
-	return true, nil
+	return true
 }
 
-// previousChunked tells what the remote holds at a chunk folder's name:
-// nothing (false), or the previous version as a chunked file (true). Anything
-// else there is the user's own and refuses the upload, untouched.
-func (d *Chunk) previousChunked(ctx context.Context, remoteStorage driver.Driver, parent, name string) (bool, error) {
+// previousChunked returns what the chunk folder name holds if it is the
+// previous version of the file, and nil if there is nothing of that name.
+// Anything else there is the user's own and refuses the upload, untouched.
+func (d *Chunk) previousChunked(ctx context.Context, remoteStorage driver.Driver, parent, name string) ([]model.Obj, error) {
 	obj, err := lookup(ctx, remoteStorage, parent, name)
+	if errs.IsObjectNotFound(err) {
+		return nil, nil // parent comes with the first part
+	}
 	if err != nil || obj == nil {
-		return false, err
+		return nil, err
 	}
-	ok, err := d.isChunkedFile(ctx, remoteStorage, obj, stdpath.Join(parent, name))
-	if err != nil {
-		return false, err
+	if obj.IsDir() {
+		objs, err := op.ListFresh(ctx, remoteStorage, stdpath.Join(parent, name))
+		if err != nil || d.isChunkedFile(objs) {
+			return objs, err
+		}
 	}
-	if !ok {
-		return false, fmt.Errorf("the remote holds %s, which is not a chunked file, so it was left as it was", name)
-	}
-	return true, nil
+	return nil, fmt.Errorf("the remote holds %s, which is not a chunked file, so it was left as it was", name)
 }
 
 // publish moves a fully uploaded staging folder into place as name, keeping the
@@ -256,13 +307,13 @@ func (d *Chunk) publish(ctx context.Context, remoteStorage driver.Driver, parent
 		return err
 	}
 	defer unlock()
-	had, err := d.previousChunked(ctx, remoteStorage, parent, name)
+	previous, err := d.previousChunked(ctx, remoteStorage, parent, name)
 	if err != nil {
 		_ = op.Remove(rctx, remoteStorage, staging)
 		return err
 	}
 	backup := ""
-	if had {
+	if previous != nil {
 		backup = backupName(name)
 		// out of listings until it is either gone or all that is left
 		release := d.staging.Hold(stdpath.Join(parent, backup))
@@ -292,7 +343,7 @@ func (d *Chunk) publish(ctx context.Context, remoteStorage driver.Driver, parent
 		return err
 	}
 	if backup != "" {
-		if err := op.Remove(rctx, remoteStorage, stdpath.Join(parent, backup)); err != nil {
+		if err := d.discard(rctx, remoteStorage, stdpath.Join(parent, backup)); err != nil {
 			utils.Log.Warnf("[chunk] uploaded %s, but the previous version is left as %s: %v", dst, backup, err)
 		}
 	}

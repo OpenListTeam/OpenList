@@ -3,8 +3,6 @@ package chunk
 import (
 	"bytes"
 	"context"
-	"errors"
-	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -22,11 +20,13 @@ import (
 const (
 	noFolderRenameDriver = "LocalNoFolderRename"
 	noRenameDriver       = "LocalNoRename"
+	cachedDriver         = "LocalCached"
 )
 
 func registerTestRemotes() {
 	op.RegisterDriver(func() driver.Driver { return &localNoFolderRename{} })
 	op.RegisterDriver(func() driver.Driver { return newLocalNoRename() })
+	op.RegisterDriver(func() driver.Driver { return &localCached{} })
 }
 
 // localNoFolderRename is Local refusing to rename folders, as Lanzou does.
@@ -45,7 +45,18 @@ func (d *localNoFolderRename) Rename(ctx context.Context, srcObj model.Obj, newN
 	return d.Local.Rename(ctx, srcObj, newName)
 }
 
-// localNoRename is Local without Rename.
+// localCached is Local with its listings cached and, as S3 or WebDAV, able to
+// find a folder without listing the one above.
+type localCached struct{ local.Local }
+
+func (d *localCached) Config() driver.Config {
+	c := d.Local.Config()
+	c.Name, c.NoCache = cachedDriver, false
+	return c
+}
+
+// localNoRename is Local without Rename that, as a cloud drive, stores a part
+// only once it has all of it.
 type localNoRename struct {
 	driver.Driver
 	l *local.Local
@@ -71,6 +82,9 @@ func (d *localNoRename) MakeDir(ctx context.Context, parentDir model.Obj, dirNam
 }
 func (d *localNoRename) Remove(ctx context.Context, obj model.Obj) error { return d.l.Remove(ctx, obj) }
 func (d *localNoRename) Put(ctx context.Context, dstDir model.Obj, file model.FileStreamer, up driver.UpdateProgress) error {
+	if _, err := file.CacheFullAndWriter(nil, nil); err != nil {
+		return err
+	}
 	return d.l.Put(ctx, dstDir, file, up)
 }
 
@@ -89,24 +103,6 @@ func putHashed(t *testing.T, d driver.Driver, name string, data []byte) {
 	}, nil)
 	if err != nil {
 		t.Fatalf("upload %s: %v", name, err)
-	}
-}
-
-// A remote may implement Rename and still refuse to rename folders (Lanzou).
-// Uploads then write their parts in place, instead of staging them only to
-// fail moving the staging folder into place.
-func TestChunkUploadsWhereFoldersCannotBeRenamed(t *testing.T) {
-	d, root := newChunkStorageOver(t, noFolderRenameDriver, "")
-	for _, b := range []byte{'a', 'b'} {
-		if err := putFile(context.Background(), d, "f.bin", bytes.NewReader(content(3000, b)), 3000); err != nil {
-			t.Fatalf("upload of %c: %v", b, err)
-		}
-		if got := readChunked(t, root, "f.bin"); !bytes.Equal(got, content(3000, b)) {
-			t.Fatalf("after the upload of %c the file holds %d bytes of other content", b, len(got))
-		}
-	}
-	if left := stagingLeftovers(t, root); len(left) != 0 {
-		t.Fatalf("staging left behind: %v", left)
 	}
 }
 
@@ -134,29 +130,5 @@ func TestChunkInPlaceOverwriteLeavesNothingOfThePreviousVersion(t *testing.T) {
 				t.Fatalf("hash markers = %v (%v), want only %s", markers, err, want)
 			}
 		})
-	}
-}
-
-// Written in place, a failed upload leaves no file behind: its parts replaced
-// some of the previous version's, and what is left must list neither as a mix
-// of both versions nor as the start of the new one.
-func TestChunkInPlaceFailedUploadLeavesNoFile(t *testing.T) {
-	for _, remote := range []string{noRenameDriver, noFolderRenameDriver} {
-		for _, previous := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s/previous=%v", remote, previous), func(t *testing.T) {
-				d, _ := newChunkStorageOver(t, remote, "")
-				if previous {
-					putHashed(t, d, "f.bin", content(5000, 'a'))
-				}
-				boom := errors.New("client went away")
-				r := &testReader{data: content(5000, 'b'), failAt: 2500, failErr: boom}
-				if err := putFile(context.Background(), d, "f.bin", r, 5000); !errors.Is(err, boom) {
-					t.Fatalf("upload = %v, want %v", err, boom)
-				}
-				if names := listNames(t, d); len(names) != 0 {
-					t.Fatalf("listing = %v, want nothing", names)
-				}
-			})
-		}
 	}
 }

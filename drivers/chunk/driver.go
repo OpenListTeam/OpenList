@@ -502,33 +502,21 @@ func (d *Chunk) Put(ctx context.Context, dstDir model.Obj, file model.FileStream
 	}
 	// released after the staging folder is moved into place or removed
 	defer release()
-	if err := d.putParts(ctx, remoteStorage, staging, file, up); err != nil {
+	if _, err := d.putParts(ctx, remoteStorage, staging, file, up); err != nil {
 		_ = op.Remove(context.WithoutCancel(ctx), remoteStorage, staging)
 		return err
 	}
 	return d.publish(ctx, remoteStorage, parent, staging, name)
 }
 
-// putParts uploads the hash markers and the parts of file into dir.
-func (d *Chunk) putParts(ctx context.Context, remoteStorage driver.Driver, dir string, file model.FileStreamer, up driver.UpdateProgress) error {
+// putParts uploads the parts of file and then its hash markers into dir. It
+// returns how many parts went in.
+func (d *Chunk) putParts(ctx context.Context, remoteStorage driver.Driver, dir string, file model.FileStreamer, up driver.UpdateProgress) (int, error) {
 	upReader := &driver.ReaderUpdatingProgress{
 		Reader:         file,
 		UpdateProgress: up,
 	}
 	skipHookCtx := context.WithValue(ctx, conf.SkipHookKey, struct{}{})
-	if d.StoreHash {
-		for ht, value := range file.GetHash().All() {
-			_ = op.Put(skipHookCtx, remoteStorage, dir, &stream.FileStream{
-				Obj: &model.Object{
-					Name:     d.hashMarkerName(ht, value),
-					Size:     1,
-					Modified: file.ModTime(),
-				},
-				Mimetype: "application/octet-stream",
-				Reader:   bytes.NewReader([]byte{0}), // 兼容不支持空文件的驱动
-			}, nil)
-		}
-	}
 	fullPartCount := int(file.GetSize() / d.PartSize)
 	tailSize := file.GetSize() % d.PartSize
 	if tailSize == 0 && fullPartCount > 0 {
@@ -546,10 +534,10 @@ func (d *Chunk) putParts(ctx context.Context, remoteStorage driver.Driver, dir s
 			Reader:   io.LimitReader(upReader, d.PartSize),
 		}, nil)
 		if err != nil {
-			return err
+			return partIndex, err
 		}
 	}
-	return op.Put(ctx, remoteStorage, dir, &stream.FileStream{
+	err := op.Put(ctx, remoteStorage, dir, &stream.FileStream{
 		Obj: &model.Object{
 			Name:     d.getPartName(fullPartCount),
 			Size:     tailSize,
@@ -558,6 +546,23 @@ func (d *Chunk) putParts(ctx context.Context, remoteStorage driver.Driver, dir s
 		Mimetype: file.GetMimetype(),
 		Reader:   upReader,
 	}, nil)
+	if err != nil {
+		return fullPartCount, err
+	}
+	if d.StoreHash {
+		for ht, value := range file.GetHash().All() {
+			_ = op.Put(skipHookCtx, remoteStorage, dir, &stream.FileStream{
+				Obj: &model.Object{
+					Name:     d.hashMarkerName(ht, value),
+					Size:     1,
+					Modified: file.ModTime(),
+				},
+				Mimetype: "application/octet-stream",
+				Reader:   bytes.NewReader([]byte{0}), // 兼容不支持空文件的驱动
+			}, nil)
+		}
+	}
+	return fullPartCount + 1, nil
 }
 
 func (d *Chunk) getPartName(part int) string {
