@@ -179,8 +179,8 @@ func TestPutRefusesToReplaceAFolder(t *testing.T) {
 		file := &stream.FileStream{Obj: &model.Object{Name: "report", Size: 50}, Reader: strings.NewReader("")}
 		err := op.Put(ctx, d, "/", file, nil)
 		cancel()
-		if !errors.Is(err, errs.NotFile) {
-			t.Errorf("folder of size %d: Put = %v, want errs.NotFile", size, err)
+		if !errors.Is(err, errs.ObjectAlreadyExists) {
+			t.Errorf("folder of size %d: Put = %v, want errs.ObjectAlreadyExists", size, err)
 		}
 		if got, want := d.listing(), fmt.Sprintf("report=%d", size); got != want {
 			t.Errorf("folder of size %d: storage holds [%s], want [%s] untouched", size, got, want)

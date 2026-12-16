@@ -143,7 +143,9 @@ func (d *SMB) Rename(ctx context.Context, srcObj model.Obj, newName string) erro
 	dstPath := filepath.Join(filepath.Dir(srcPath), newName)
 	err := d.fs.Rename(srcPath, dstPath)
 	if err != nil {
-		d.cleanLastConnTime()
+		if !refused(err) {
+			d.cleanLastConnTime()
+		}
 		return err
 	}
 	d.updateLastConnTime()
@@ -240,6 +242,10 @@ func (d *SMB) Put(ctx context.Context, dstDir model.Obj, stream model.FileStream
 		return err
 	}
 	if err = out.Close(); err != nil {
+		return err
+	}
+	// an upload canceled while its last bytes went in must not replace a later one
+	if err = ctx.Err(); err != nil {
 		return err
 	}
 	err = d.fs.Rename(target, fullPath)

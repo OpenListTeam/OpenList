@@ -7,6 +7,7 @@ import (
 	stdpath "path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -656,6 +657,11 @@ func Remove(ctx context.Context, storage driver.Driver, path string) error {
 // one upload at a time.
 var overwriteTurns driver.KeyedMutex
 
+// turnTimeout bounds the wait for a turn. Nobody reads the waiting upload
+// meanwhile, and that can hold up everybody else on the same connection, as
+// behind a tunnel.
+var turnTimeout = 10 * time.Second
+
 func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file model.FileStreamer, up driver.UpdateProgress) (err error) {
 	defer func() {
 		if err := file.Close(); err != nil {
@@ -676,22 +682,34 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 	dstPath := stdpath.Join(dstDirPath, file.GetName())
 	tempName := movedAsideName(file.GetName())
 	tempPath := stdpath.Join(dstDirPath, tempName)
+	endTurn := func() {}
 	if storage.Config().NoOverwriteUpload && ctx.Value(conf.SkipNoOverwriteKey) == nil {
 		// the uploads of a file take turns from looking for the old obj to
 		// settling it: one finishing while another has the old obj aside would
 		// be renamed over by its restore
-		unlock, err := overwriteTurns.Lock(ctx, Key(storage, dstPath))
+		waiting, cancel := context.WithTimeout(ctx, turnTimeout)
+		unlock, err := overwriteTurns.Lock(waiting, Key(storage, dstPath))
+		cancel()
 		if err != nil {
+			if ctx.Err() == nil {
+				return errors.Errorf("another upload is still replacing %s, retry later", file.GetName())
+			}
 			return err
 		}
-		defer unlock()
+		endTurn = sync.OnceFunc(unlock)
+		defer endTurn()
 	}
 	fi, err := GetUnwrap(ctx, storage, dstPath)
+	if err != nil {
+		// no old obj to settle: others need not wait for this upload, whose
+		// client may be long gone
+		endTurn()
+	}
 	if err == nil && fi.IsDir() {
 		// no previous version of the file: replacing it would remove the
 		// folder with everything in it, and many storages list folders with
 		// size 0, which reads as an empty file below
-		return errors.WithMessagef(errs.NotFile, "a folder already exists at %s", dstPath)
+		return errors.WithMessagef(errs.ObjectAlreadyExists, "a folder already exists at %s", dstPath)
 	}
 	if err == nil {
 		if fi.GetSize() == 0 {
@@ -699,6 +717,7 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 			if err != nil {
 				return errors.WithMessagef(err, "while uploading, failed remove existing file which size = 0")
 			}
+			endTurn() // nothing left to settle either
 		} else if storage.Config().NoOverwriteUpload && ctx.Value(conf.SkipNoOverwriteKey) == nil {
 			// try to rename old obj
 			err = Rename(ctx, storage, dstPath, tempName)

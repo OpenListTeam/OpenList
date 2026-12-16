@@ -308,6 +308,11 @@ func (d *Chunk) publish(ctx context.Context, remoteStorage driver.Driver, parent
 	}
 	defer unlock()
 	previous, err := d.previousChunked(ctx, remoteStorage, parent, name)
+	if err == nil {
+		// some remotes look and rename regardless of the context: an upload
+		// canceled meanwhile must not replace a later one
+		err = ctx.Err()
+	}
 	if err != nil {
 		_ = op.Remove(rctx, remoteStorage, staging)
 		return err
@@ -326,7 +331,11 @@ func (d *Chunk) publish(ctx context.Context, remoteStorage driver.Driver, parent
 			return err
 		}
 	}
-	if err := renameOnRemote(ctx, remoteStorage, staging, name); err != nil {
+	err = ctx.Err()
+	if err == nil {
+		err = renameOnRemote(ctx, remoteStorage, staging, name)
+	}
+	if err != nil {
 		_ = op.Remove(rctx, remoteStorage, staging)
 		if backup == "" {
 			return err
