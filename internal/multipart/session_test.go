@@ -822,7 +822,7 @@ func TestResumeSameFile(t *testing.T) {
 			}
 
 			again := withMD5(withIdentity(initReq(user, totalSize, chunkSize), tc.againIdentity), tc.againMD5)
-			resumed, ok := m.ResumeSameFile(again)
+			resumed, ok := m.ResumeSameFile(again, 0) // the stub has written nothing
 			if ok != tc.want {
 				t.Fatalf("ResumeSameFile = %v, want %v", ok, tc.want)
 			}
@@ -845,19 +845,24 @@ func TestResumeSameFile(t *testing.T) {
 	}
 }
 
-// A failed session keeps its identity for the next attempt, and an init
-// proving that identity later resumes whatever the attempt received by then.
-// Only an init with the same identity may resume it: another file would have
-// its chunks resumed as the first one's.
-func TestFailedSessionResumesOnlyForTheSameIdentity(t *testing.T) {
+// A failed session keeps its identity and hashes for the next attempt. An init
+// proving that identity later resumes whatever the attempt received by then,
+// and storage may finish from the hashes alone (rapid upload). Only an init
+// with the same ones may resume it: another file would have its chunks resumed
+// as the first one's, or the first one stored in its place.
+func TestFailedSessionResumesOnlyForTheSameFile(t *testing.T) {
 	cases := []struct {
 		name     string
 		identity string
+		md5      string
 		resume   bool
 	}{
-		{"same identity", "file-a", true},
-		{"other identity", "file-b", false},
-		{"no identity", "", false},
+		{"same identity and hash", "file-a", "md5-a", true},
+		// the same whole-file hash proves the content on its own
+		{"other identity, same hash", "file-b", "md5-a", true},
+		{"no identity, same hash", "", "md5-a", true},
+		// the identity covers only part of the content
+		{"same identity, other hash", "file-a", "md5-b", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -872,14 +877,14 @@ func TestFailedSessionResumesOnlyForTheSameIdentity(t *testing.T) {
 				_, err := io.Copy(io.Discard, fs)
 				return err
 			})
-			req := withIdentity(initReq(user, 2048, 1024), "file-a")
+			req := withMD5(withIdentity(initReq(user, 2048, 1024), "file-a"), "md5-a")
 			first, _, err := m.Init(req)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = m.Abort(user, first.ID) })
 			waitState(t, m, user, first.ID, StateFailedRetriable)
-			again, resumed, err := m.Init(withIdentity(req, tc.identity))
+			again, resumed, err := m.Init(withMD5(withIdentity(req, tc.identity), tc.md5))
 			if err != nil {
 				t.Fatal(err)
 			}

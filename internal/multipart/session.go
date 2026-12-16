@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	stdpath "path"
@@ -203,29 +204,35 @@ func sessionKey(userID uint, path string, size int64) string {
 // client can do is splice its own upload, which it could equally do by
 // uploading the spliced file directly.
 func qualifiesResume(s *Session, req InitReq) bool {
-	// unlike the file hashes, the identity fingerprint is sent regardless of
-	// whether rapid upload was requested. It is opaque and may cover only part
-	// of the content (the web client hashes the first and last MiB), so a hash
-	// both sides sent must still agree
-	if s.Identity != "" || req.Identity != "" {
-		return s.Identity != "" && s.Identity == req.Identity && !hashesConflict(s.Hashes, req.Hashes)
+	// whole-file hashes both sides sent prove the content on their own, also
+	// where the identity differs, as for the same file with a new timestamp
+	if hashesQualifyResume(s.Hashes, req.Hashes) {
+		return true
 	}
-	return hashesQualifyResume(s.Hashes, req.Hashes)
+	// otherwise the identity fingerprint decides. Unlike the file hashes it is
+	// sent regardless of whether rapid upload was requested. It is opaque and
+	// may cover only part of the content (the web client hashes the first and
+	// last MiB), so a hash both sides sent must still agree
+	return s.Identity != "" && s.Identity == req.Identity && !hashesConflict(s.Hashes, req.Hashes)
 }
 
 // resumes reports whether an init for req picks up s, in state st, instead of
-// superseding it. A failed session needs no proof, but keeps its identity for
-// the next attempt, and a later init proving that identity resumes whatever
-// that attempt received: an init with another identity, or none where the
-// session has one, starts a new session instead.
+// superseding it. A failed session holds no data any more, but keeps its
+// identity and hashes for the next attempt: a later init proving that identity
+// resumes whatever that attempt received, and storage may finish from the
+// hashes alone (rapid upload). So the init must describe the file with the same
+// ones, or it starts a new session instead; the same whole-file hashes are
+// enough on their own.
 func resumes(s *Session, st State, req InitReq) bool {
-	return (st == StateFailedRetriable && s.Identity == req.Identity) ||
+	return (st == StateFailedRetriable && sameHashes(s.Hashes, req.Hashes) && (len(s.Hashes) > 0 || s.Identity == req.Identity)) ||
 		(st == StateReceiving && qualifiesResume(s, req))
 }
 
 // ResumeSameFile resumes the session for req's user, path and size if its
-// upload attempt is still running and req proves it is the same file by
-// identity or hashes, and reports whether it did. Resuming continues that
+// upload attempt is still running, req proves it is the same file by identity
+// or hashes, and the destination, written in place, holds exactly the
+// destSize bytes the attempt has written so far, and reports whether it did.
+// Anything else there is another file. Resuming continues that
 // upload, whose destination was checked when it started, and an upload that is
 // never interrupted is not checked again before it finishes either: a client
 // that refuses to overwrite may skip "file exists" for this resume, and only
@@ -236,7 +243,7 @@ func resumes(s *Session, st State, req InitReq) bool {
 // fresh upload. A session whose attempt is over does not qualify: resuming it
 // starts a new attempt that writes the destination afresh, and whatever is
 // there by then may be another file.
-func (m *Manager) ResumeSameFile(req InitReq) (SessionSnapshot, bool) {
+func (m *Manager) ResumeSameFile(req InitReq, destSize int64) (SessionSnapshot, bool) {
 	m.mu.Lock()
 	s, ok := m.byID[m.byKey[sessionKey(req.User.ID, req.Path, req.Size)]]
 	if !ok {
@@ -244,15 +251,29 @@ func (m *Manager) ResumeSameFile(req InitReq) (SessionSnapshot, bool) {
 		return SessionSnapshot{}, false
 	}
 	s.mu.Lock()
-	live := s.state == StateReceiving && s.win != nil && !s.win.Closed()
+	live := s.state == StateReceiving && s.win != nil && !s.win.Closed() && s.win.Snapshot().ReadPos == destSize
 	s.mu.Unlock()
 	if !live || !qualifiesResume(s, req) {
 		m.mu.Unlock()
 		return SessionSnapshot{}, false
 	}
+	s.addHashes(req.Hashes)
 	m.mu.Unlock()
 	s.touch()
 	return s.Snapshot(), true
+}
+
+// addHashes makes a session that resumes remember the hashes the init sent, so
+// that the next init is checked against them as well. The map is replaced, not
+// changed: the running driver may be reading it. The caller must hold
+// Manager.mu.
+func (s *Session) addHashes(hashes map[*utils.HashType]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	all := make(map[*utils.HashType]string, len(s.Hashes)+len(hashes))
+	maps.Copy(all, s.Hashes)
+	maps.Copy(all, hashes)
+	s.Hashes = all
 }
 
 // hashesConflict reports whether a hash type sent on both inits differs.
@@ -279,6 +300,19 @@ func hashesQualifyResume(old, new map[*utils.HashType]string) bool {
 		}
 	}
 	return shared
+}
+
+// sameHashes reports whether both inits sent exactly the same hashes.
+func sameHashes(a, b map[*utils.HashType]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for t, av := range a {
+		if bv, ok := b[t]; !ok || bv != av {
+			return false
+		}
+	}
+	return true
 }
 
 // StartGC sweeps ring files orphaned by a previous run and starts the expiry
@@ -318,10 +352,12 @@ func (m *Manager) gc() {
 	}
 }
 
-// terminate aborts a session (if still receiving) and drops it from the maps.
+// terminate aborts a session (unless it already finished) and drops it from
+// the maps.
 func (m *Manager) terminate(s *Session, cause error) {
 	s.mu.Lock()
-	if s.state == StateReceiving {
+	if s.state == StateReceiving || s.state == StateFailedRetriable {
+		// a dropped session must not start another attempt either
 		s.state = StateAborted
 		s.err = cause
 	}
@@ -384,11 +420,10 @@ func (m *Manager) Init(req InitReq) (SessionSnapshot, bool, error) {
 			s.mu.Lock()
 			st := s.state
 			s.mu.Unlock()
-			// failed_retriable needs no proof: nothing of the old attempt
-			// survives except CRCs, and the re-fill CRC check catches a changed
-			// file. A receiving session still holds data, so it only resumes
-			// when the client proves it is the same file (see resumes).
+			// both a failed and a receiving session only resume for the file
+			// they were started with (see resumes)
 			if resumes(s, st, req) {
+				s.addHashes(req.Hashes)
 				m.mu.Unlock()
 				s.touch()
 				return s.Snapshot(), true, nil
@@ -540,9 +575,9 @@ func (m *Manager) Chunk(user *model.User, id string, idx int, body io.Reader) (S
 	case StateReceiving:
 	case StateFailedRetriable:
 		if idx != 0 {
-			snap := s.snapshotLocked()
+			snap, cause := s.snapshotLocked(), s.err
 			s.mu.Unlock()
-			return snap, fmt.Errorf("upload attempt failed, resend from chunk 0 to retry: %w", s.err)
+			return snap, fmt.Errorf("upload attempt failed, resend from chunk 0 to retry: %w", cause)
 		}
 		if err := m.startAttemptLocked(s); err != nil {
 			snap := s.snapshotLocked()

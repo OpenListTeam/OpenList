@@ -89,16 +89,6 @@ func MultipartInit(c *gin.Context) {
 		common.ErrorStrResp(c, errs.IgnoredSystemFile.Error(), 403)
 		return
 	}
-	// fail fast on unusable destinations instead of letting the pipeline discover it
-	storage, _, err := op.GetStorageAndActualPath(dir)
-	if err != nil {
-		common.ErrorResp(c, err, 500)
-		return
-	}
-	if storage.Config().NoUpload {
-		common.ErrorResp(c, errs.UploadNotSupported, 405)
-		return
-	}
 	h := make(map[*utils.HashType]string)
 	if md5 := c.GetHeader("X-File-Md5"); md5 != "" {
 		h[utils.MD5] = md5
@@ -134,14 +124,27 @@ func MultipartInit(c *gin.Context) {
 		// an interrupted upload resumes even though in-place drivers have
 		// already written its partial output to the destination; anything
 		// else is a new upload and must not replace an existing file
-		if snap, ok := multipart.DefaultManager.ResumeSameFile(req); ok {
+		if res, _ := fs.Get(c.Request.Context(), path, &fs.GetArgs{NoLog: true}); res != nil {
+			snap, ok := multipart.DefaultManager.ResumeSameFile(req, res.GetSize())
+			if !ok {
+				common.ErrorStrResp(c, "file exists", 403)
+				return
+			}
 			common.SuccessResp(c, MultipartInitResp{SessionSnapshot: snap, Resumed: true})
 			return
 		}
-		if res, _ := fs.Get(c.Request.Context(), path, &fs.GetArgs{NoLog: true}); res != nil {
-			common.ErrorStrResp(c, "file exists", 403)
-			return
-		}
+	}
+	// fail fast on unusable destinations instead of letting the pipeline discover
+	// it. Not before the exists check: lookups alternate between two balanced
+	// storages, and in this order the check sees the one the upload writes to
+	storage, _, err := op.GetStorageAndActualPath(dir)
+	if err != nil {
+		common.ErrorResp(c, err, 500)
+		return
+	}
+	if storage.Config().NoUpload {
+		common.ErrorResp(c, errs.UploadNotSupported, 405)
+		return
 	}
 	snap, resumed, err := multipart.DefaultManager.Init(req)
 	if err != nil {
