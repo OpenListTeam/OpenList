@@ -434,49 +434,6 @@ func TestChunkKeepsUnrestorableBackup(t *testing.T) {
 	}
 }
 
-// With ChunkLargeFileOnly, an overwrite across the threshold replaces the
-// previous version whichever way it was stored: no second entry is left, and
-// Get serves the new content. A user's own entry that only shares the name of
-// the other form stays.
-func TestChunkOverwriteAcrossTheThreshold(t *testing.T) {
-	d, root := newChunkStorageWith(t, `"chunk_large_file_only":true`)
-	ctx := context.Background()
-	small, large := content(500, 'a'), content(3*testPartSize, 'b')
-	check := func(want []byte) {
-		t.Helper()
-		if names := listNames(t, d); len(names) != 1 || names[0] != "f.bin" {
-			t.Fatalf("listing = %v, want [f.bin]", names)
-		}
-		obj, err := op.Get(ctx, d, "/f.bin")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if obj.GetSize() != int64(len(want)) {
-			t.Fatalf("Get reports %d bytes, want %d", obj.GetSize(), len(want))
-		}
-	}
-	for _, body := range [][]byte{small, large, small} {
-		if err := putFile(ctx, d, "f.bin", bytes.NewReader(body), int64(len(body))); err != nil {
-			t.Fatalf("upload of %d bytes: %v", len(body), err)
-		}
-		check(body)
-	}
-	if got, err := os.ReadFile(filepath.Join(root, "f.bin")); err != nil || !bytes.Equal(got, small) {
-		t.Fatalf("whole file = %d bytes, %v", len(got), err)
-	}
-	// a plain file named like a chunk folder is not one
-	lookalike := filepath.Join(root, "[openlist_chunk]g.bin")
-	if err := os.WriteFile(lookalike, []byte("mine"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := putFile(ctx, d, "g.bin", bytes.NewReader(small), int64(len(small))); err != nil {
-		t.Fatalf("upload: %v", err)
-	}
-	if _, err := os.Stat(lookalike); err != nil {
-		t.Fatalf("a user's file named like a chunk folder was removed: %v", err)
-	}
-}
-
 // Entries of a chunk folder that are not part indexes, a negative number among
 // them, are no parts: listing or getting the file must not crash on them.
 func TestChunkIgnoresEntriesThatAreNoPartIndex(t *testing.T) {

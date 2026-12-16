@@ -107,10 +107,7 @@ func (d *Chunk) putInPlace(ctx context.Context, remoteStorage driver.Driver, par
 		_ = op.Remove(context.WithoutCancel(ctx), remoteStorage, dir)
 		return err
 	}
-	if err := d.dropStale(ctx, remoteStorage, dir, file); err != nil {
-		return err
-	}
-	return d.dropOtherForm(ctx, remoteStorage, parent, file.GetName(), false)
+	return d.dropStale(ctx, remoteStorage, dir, file)
 }
 
 // dropStale removes what a previous version left in the chunk folder dir that
@@ -242,29 +239,6 @@ func (d *Chunk) previousChunked(ctx context.Context, remoteStorage driver.Driver
 	return true, nil
 }
 
-// dropOtherForm removes the previous version of a file that a successful upload
-// stored the other way, across ChunkLargeFileOnly's threshold: whole while the
-// new one is chunked (folder false), or chunked while the new one is whole
-// (folder true). Left in place, the file would be listed twice, and Get
-// prefers the whole one. Only a whole file, or a folder holding a chunked
-// file, is that form. The caller holds the destination's publish lock.
-func (d *Chunk) dropOtherForm(ctx context.Context, remoteStorage driver.Driver, parent, other string, folder bool) error {
-	rctx := context.WithoutCancel(ctx)
-	obj, err := lookup(rctx, remoteStorage, parent, other)
-	if err != nil || obj == nil || obj.IsDir() != folder {
-		return err
-	}
-	if folder {
-		if ok, err := d.isChunkedFile(rctx, remoteStorage, obj, stdpath.Join(parent, other)); err != nil || !ok {
-			return err
-		}
-	}
-	if err := op.Remove(rctx, remoteStorage, stdpath.Join(parent, other)); err != nil {
-		return fmt.Errorf("uploaded, but the previous version stored as %s could not be removed: %w", other, err)
-	}
-	return nil
-}
-
 // publish moves a fully uploaded staging folder into place as name, keeping the
 // previous version apart until the new one is in. A remote may rename by
 // copying part by part, so a failed move can leave either side half done:
@@ -322,5 +296,5 @@ func (d *Chunk) publish(ctx context.Context, remoteStorage driver.Driver, parent
 			utils.Log.Warnf("[chunk] uploaded %s, but the previous version is left as %s: %v", dst, backup, err)
 		}
 	}
-	return d.dropOtherForm(ctx, remoteStorage, parent, strings.TrimPrefix(name, d.ChunkPrefix), false)
+	return nil
 }

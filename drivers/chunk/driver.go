@@ -488,24 +488,11 @@ func (d *Chunk) Put(ctx context.Context, dstDir model.Obj, file model.FileStream
 	if err != nil {
 		return err
 	}
-	if d.Thumbnail && dstDir.GetName() == ".thumbnails" {
+	if (d.Thumbnail && dstDir.GetName() == ".thumbnails") || (d.ChunkLargeFileOnly && file.GetSize() <= d.PartSize) {
 		return op.Put(ctx, remoteStorage, stdpath.Join(remoteActualPath, dstDir.GetPath()), file, up)
 	}
 	parent := stdpath.Join(remoteActualPath, dstDir.GetPath())
 	name := d.ChunkPrefix + file.GetName()
-	if d.ChunkLargeFileOnly && file.GetSize() <= d.PartSize {
-		// written whole, in turn with other uploads of the file, as dropping
-		// the chunked form must not hit a version written meanwhile
-		unlock, err := d.publishing.Lock(ctx, stdpath.Join(parent, name))
-		if err != nil {
-			return err
-		}
-		defer unlock()
-		if err := op.Put(ctx, remoteStorage, parent, file, up); err != nil {
-			return err
-		}
-		return d.dropOtherForm(ctx, remoteStorage, parent, name, true)
-	}
 	staging, release, err := d.stage(ctx, remoteStorage, parent)
 	if err != nil {
 		return err
