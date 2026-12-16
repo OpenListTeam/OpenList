@@ -65,6 +65,11 @@ var (
 	// ErrPreviousUploadRunning refuses an init while an earlier attempt still
 	// runs and may write the same destination; retry shortly.
 	ErrPreviousUploadRunning = errors.New("a previous upload to this path is still stopping, retry shortly")
+	// ErrDestinationBusy refuses an init while another user's upload writes the
+	// same destination. It lets go when it ends, or once its client sent nothing
+	// for AttemptIdleTimeout.
+	ErrDestinationBusy = errors.New("another user is uploading to this path, retry later")
+	errSuperseded      = errors.New("superseded by a new upload of the same path")
 	// errAttemptIdle marks an attempt released by AttemptIdleTimeout.
 	errAttemptIdle = errors.New("no data from the client, upload attempt released")
 )
@@ -384,6 +389,26 @@ func (m *Manager) terminate(s *Session, cause error) {
 	}()
 }
 
+// yield makes an unfinished session give way to a new upload of its destination
+// by user, and reports whether it was unfinished. It is aborted right here, so
+// that no refill starts another attempt next to the new upload. Another user's
+// running upload does not give way.
+func (s *Session) yield(user *model.User) (unfinished bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch s.state {
+	case StateReceiving:
+		if s.Creator.ID != user.ID {
+			return true, ErrDestinationBusy
+		}
+	case StateFailedRetriable:
+	default:
+		return false, nil
+	}
+	s.state, s.err = StateAborted, errSuperseded
+	return true, nil
+}
+
 func isClosed(ch <-chan struct{}) bool {
 	select {
 	case <-ch:
@@ -450,6 +475,7 @@ func (m *Manager) get(user *model.User, id string) (*Session, error) {
 
 // Init creates a session and starts its pipeline, or returns the live session
 // for the same (user, path, size) so an interrupted client resumes implicitly.
+// It refuses with ErrDestinationBusy while another user uploads to the path.
 func (m *Manager) Init(req InitReq) (SessionSnapshot, bool, error) {
 	m.ensureGC()
 	if req.Size <= 0 {
@@ -478,38 +504,49 @@ func (m *Manager) Init(req InitReq) (SessionSnapshot, bool, error) {
 	if id, ok := m.byKey[key]; ok {
 		if s, ok := m.byID[id]; ok {
 			s.mu.Lock()
-			st := s.state
+			st, released := s.state, s.released != nil
 			s.mu.Unlock()
 			// failed_retriable needs no proof: nothing of the old attempt
 			// survives except CRCs, and the re-fill CRC check catches a changed
 			// file. But the next attempt hands storage the session's hashes,
 			// and a driver may finish from those alone (rapid upload), so the
 			// init must describe the file with the same ones. A receiving
-			// session still holds data, so it only resumes when hashes prove
-			// it is the same file.
+			// session still holds data, unless it is being released for
+			// idleness, so it only resumes when hashes prove it is the same
+			// file.
 			if (st == StateFailedRetriable && sameHashes(s.Hashes, req.Hashes)) ||
-				(st == StateReceiving && hashesQualifyResume(s.Hashes, req.Hashes)) {
+				(st == StateReceiving && !released && hashesQualifyResume(s.Hashes, req.Hashes)) {
 				m.mu.Unlock()
 				s.touch()
 				return s.Snapshot(), true, nil
 			}
 		}
 	}
-	// a new upload: every other session for this destination makes way for it,
-	// whatever its size or user (a finished session, the same path and size
-	// without proof of identity, another file altogether)
-	var others []*Session
+	// a new upload: whatever could still write this destination gives way to it,
+	// whatever its size, except another user's running upload
+	var others, old []*Session
 	for _, s := range m.byID {
-		if s.Path == req.Path {
+		if s.Path != req.Path {
+			continue
+		}
+		unfinished, err := s.yield(req.User)
+		if err != nil {
+			m.mu.Unlock()
+			return SessionSnapshot{}, false, err
+		}
+		// a finished session stays for its client to collect the outcome,
+		// unless the new one takes its key
+		if unfinished || m.byKey[key] == s.ID {
 			others = append(others, s)
 		}
+		// finished or not, its attempt may not have returned yet
+		old = append(old, s)
 	}
 	m.mu.Unlock()
 	for _, s := range others {
-		m.terminate(s, errors.New("superseded by a new upload of the same path"))
+		m.terminate(s, errSuperseded)
 	}
 	m.mu.Lock()
-	old := make([]*Session, 0, len(m.retiring[req.Path]))
 	for s := range m.retiring[req.Path] {
 		old = append(old, s)
 	}
@@ -790,9 +827,10 @@ func (m *Manager) Chunk(user *model.User, id string, idx int, body io.Reader) (S
 		}
 		s.mu.Lock()
 		// the verdict of the attempt this chunk was sent to: a later attempt
-		// may have started and ended meanwhile
+		// may have started and ended meanwhile. If that stored the file, the
+		// chunk is merely late
 		st, cause := s.state, s.err
-		if end != nil && end.state != "" {
+		if st != StateCompleted && end != nil && end.state != "" {
 			st, cause = end.state, end.err
 		}
 		snap := s.snapshotLocked()

@@ -131,10 +131,10 @@ func MultipartInit(c *gin.Context) {
 	common.SuccessResp(c, MultipartInitResp{SessionSnapshot: snap, Resumed: resumed})
 }
 
-// multipartInitErrCode: 409 asks the client to retry an init shortly, as an
-// earlier upload is still letting go of the destination.
+// multipartInitErrCode: 409 asks the client to retry an init later, as another
+// upload holds the destination or is still letting go of it.
 func multipartInitErrCode(err error) int {
-	if errors.Is(err, multipart.ErrPreviousUploadRunning) {
+	if errors.Is(err, multipart.ErrPreviousUploadRunning) || errors.Is(err, multipart.ErrDestinationBusy) {
 		return 409
 	}
 	if errors.Is(err, multipart.ErrTooManyChunks) {

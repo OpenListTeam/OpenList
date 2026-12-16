@@ -1259,8 +1259,8 @@ func TestActivityKeepsSessionAlive(t *testing.T) {
 	}
 }
 
-// One upload writes a destination at a time, whatever its size or user: an init
-// that does not resume supersedes every other session for the same path, and
+// One upload writes a destination at a time, whatever its size: an init that
+// does not resume supersedes its user's other uploads of the same path, and
 // starts only once their attempts let go of the destination. Otherwise a
 // dropped or abandoned upload of another size, cleaning up after its cancel,
 // could delete the file that replaced it.
@@ -1268,12 +1268,10 @@ func TestOneUploadPerDestination(t *testing.T) {
 	const chunkSize = 1024
 	for _, tc := range []struct {
 		name  string
-		abort bool        // the client cancels the first upload first
-		user  *model.User // who starts the second upload
+		abort bool // the client cancels the first upload first
 	}{
 		{name: "aborted, other size", abort: true},
 		{name: "live, other size"},
-		{name: "live, other user", user: &model.User{ID: 8, Username: "other"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := setupSessionTest(t)
@@ -1291,14 +1289,9 @@ func TestOneUploadPerDestination(t *testing.T) {
 					t.Fatalf("Abort: %v", err)
 				}
 			}
-			second := user
-			size := int64(3 * chunkSize)
-			if tc.user != nil {
-				second, size = tc.user, 4*chunkSize
-			}
 			done := make(chan SessionSnapshot, 1)
 			go func() {
-				snap, _, err := m.Init(initReq(second, size, chunkSize))
+				snap, _, err := m.Init(initReq(user, 3*chunkSize, chunkSize))
 				if err != nil {
 					t.Errorf("Init: %v", err)
 				}
@@ -1313,12 +1306,46 @@ func TestOneUploadPerDestination(t *testing.T) {
 			}
 			release()
 			snap := <-done
-			t.Cleanup(func() { _ = m.Abort(second, snap.ID) })
+			t.Cleanup(func() { _ = m.Abort(user, snap.ID) })
 			log.waitFor(t, "start#2")
 			if events, peak := log.snapshot(); peak != 1 {
 				t.Fatalf("events = %v: %d attempts wrote the destination at once", events, peak)
 			}
 		})
+	}
+}
+
+// A running upload keeps its destination from other users: their init is
+// refused and leaves it alone. Once done it no longer holds the destination,
+// and its client still gets the outcome.
+func TestAnotherUsersUploadIsLeftAlone(t *testing.T) {
+	m := setupSessionTest(t)
+	const chunkSize = 1024
+	data := genData(2 * chunkSize)
+	user, other := testUser(), &model.User{ID: 8, Username: "other"}
+	stubPut(t, func(ctx context.Context, dst string, fs *stream.FileStream, up driver.UpdateProgress) error {
+		defer fs.Close()
+		_, err := io.Copy(io.Discard, fs)
+		return err
+	})
+	first, _, err := m.Init(initReq(user, 2*chunkSize, chunkSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendChunk(t, m, user, first.ID, data, 0, chunkSize)
+	if snap, _, err := m.Init(initReq(other, 2*chunkSize, chunkSize)); !errors.Is(err, ErrDestinationBusy) {
+		_ = m.Abort(other, snap.ID)
+		t.Fatalf("another user's init = %v, want %v", err, ErrDestinationBusy)
+	}
+	sendChunk(t, m, user, first.ID, data, 1, chunkSize)
+	waitState(t, m, user, first.ID, StateCompleted)
+	second, _, err := m.Init(initReq(other, 2*chunkSize, chunkSize))
+	if err != nil {
+		t.Fatalf("another user's init once the upload is done: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Abort(other, second.ID) })
+	if _, err := m.Complete(context.Background(), user, first.ID); err != nil {
+		t.Fatalf("Complete of the first upload: %v", err)
 	}
 }
 
