@@ -52,11 +52,49 @@ func resolveSymlinkFile(path string) (string, error) {
 			return path, err
 		}
 		if !filepath.IsAbs(dst) {
-			dst = filepath.Join(filepath.Dir(path), dst)
+			if runtime.GOOS == "windows" && len(dst) > 0 && os.IsPathSeparator(dst[0]) {
+				dst = filepath.VolumeName(path) + dst
+			} else {
+				dst = filepath.Dir(path) + string(filepath.Separator) + dst
+			}
 		}
-		path = dst
+		path, err = resolveSymlinkTarget(dst)
+		if err != nil {
+			return path, err
+		}
 	}
 	return path, fmt.Errorf("too many symbolic links")
+}
+
+func resolveSymlinkTarget(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return path, err
+	}
+	volume := filepath.VolumeName(path)
+	current := volume + string(filepath.Separator)
+	parts := strings.FieldsFunc(path[len(volume):], func(r rune) bool {
+		return os.IsPathSeparator(uint8(r))
+	})
+	for i, part := range parts {
+		switch part {
+		case ".":
+			continue
+		case "..":
+			current = filepath.Dir(current)
+		default:
+			candidate := filepath.Join(current, part)
+			resolved, err := filepath.EvalSymlinks(candidate)
+			if err != nil {
+				if os.IsNotExist(err) && i == len(parts)-1 {
+					return candidate, nil
+				}
+				return candidate, err
+			}
+			current = resolved
+		}
+	}
+	return current, nil
 }
 
 func isSymlinkDir(f fs.FileInfo, path string) bool {
