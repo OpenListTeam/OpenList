@@ -188,7 +188,7 @@ func (b *s3Backend) walkPage(
 	fp := path.Join(bucket, fdPath)
 	dirEntries, err := b.listDir(ctx, fp)
 	markerEntries := markerCandidates(markers, fdPath, name, includeExactMarker)
-	if err != nil && len(markerEntries) == 0 {
+	if err != nil && (err != gofakes3.ErrNoSuchKey || len(markerEntries) == 0) {
 		return false, err
 	}
 	if err := ctx.Err(); err != nil {

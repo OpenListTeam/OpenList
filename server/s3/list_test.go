@@ -13,6 +13,40 @@ import (
 	"github.com/OpenListTeam/gofakes3"
 )
 
+func TestListPagePropagatesReadErrorWithMarkers(t *testing.T) {
+	wantErr := errors.New("list failed")
+	marker := model.S3Marker{Bucket: "bucket", Key: "data/marker/"}
+	b := &s3Backend{
+		listDir: func(_ context.Context, _ string) ([]model.Obj, error) {
+			return nil, wantErr
+		},
+	}
+
+	_, err := b.listPageWithMarkers(context.Background(), "bucket", "data", "", false,
+		gofakes3.ListBucketPage{MaxKeys: 10}, []model.S3Marker{marker})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("listPageWithMarkers() error = %v, want %v", err, wantErr)
+	}
+}
+
+func TestListPageReturnsMarkersWhenDirectoryIsMissing(t *testing.T) {
+	marker := model.S3Marker{Bucket: "bucket", Key: "data/marker/"}
+	b := &s3Backend{
+		listDir: func(_ context.Context, _ string) ([]model.Obj, error) {
+			return nil, gofakes3.ErrNoSuchKey
+		},
+	}
+
+	got, err := b.listPageWithMarkers(context.Background(), "bucket", "data", "", false,
+		gofakes3.ListBucketPage{MaxKeys: 10}, []model.S3Marker{marker})
+	if err != nil {
+		t.Fatalf("listPageWithMarkers() error = %v", err)
+	}
+	if len(got.Contents) != 1 || got.Contents[0].Key != marker.Key {
+		t.Fatalf("contents = %#v, want marker %q", got.Contents, marker.Key)
+	}
+}
+
 func TestListPageBoundsRecursiveTraversal(t *testing.T) {
 	listCalls := 0
 	b := &s3Backend{

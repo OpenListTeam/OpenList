@@ -162,7 +162,7 @@ func getDirEntries(ctx context.Context, path string) ([]model.Obj, error) {
 	if errs.IsNotFoundError(err) {
 		return nil, gofakes3.ErrNoSuchKey
 	} else if err != nil {
-		return nil, gofakes3.ErrNoSuchKey
+		return nil, err
 	}
 
 	if !fi.IsDir() {
