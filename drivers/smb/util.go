@@ -2,6 +2,7 @@ package smb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -20,6 +21,14 @@ func (d *SMB) updateLastConnTime() {
 
 func (d *SMB) cleanLastConnTime() {
 	d.lastConnTime.Store(0)
+}
+
+// refused reports whether err is the server's answer to a request, which leaves
+// the connection as good as before. Connecting anew would break off every
+// transfer under way on this storage.
+func refused(err error) bool {
+	var answer *smb2.ResponseError
+	return errors.As(err, &answer) || errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrNotExist)
 }
 
 func (d *SMB) getLastConnTime() time.Time {
