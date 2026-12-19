@@ -28,6 +28,47 @@ import (
 
 const thumbPrefix = "openlist_thumb_"
 
+// resolveSymlinkFile follows symlinks like os.Create does, including dangling ones.
+func resolveSymlinkFile(path string) (string, error) {
+	for range 255 {
+		// Split preserves .. until EvalSymlinks resolves the preceding components.
+		dir, name := filepath.Split(path)
+		if dir == "" {
+			dir = "."
+		}
+		dir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return path, err
+		}
+		path = filepath.Join(dir, name)
+
+		info, err := os.Lstat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return path, nil
+			}
+			return path, err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return path, nil
+		}
+		dst, err := os.Readlink(path)
+		if err != nil {
+			return path, err
+		}
+		if !filepath.IsAbs(dst) {
+			if runtime.GOOS == "windows" && len(dst) > 0 && os.IsPathSeparator(dst[0]) {
+				dst = filepath.VolumeName(path) + dst
+			} else {
+				parent, _ := filepath.Split(path)
+				dst = parent + dst
+			}
+		}
+		path = dst
+	}
+	return path, fmt.Errorf("too many symbolic links")
+}
+
 func isSymlinkDir(f fs.FileInfo, path string) bool {
 	if f.Mode()&os.ModeSymlink == os.ModeSymlink ||
 		(runtime.GOOS == "windows" && f.Mode()&os.ModeIrregular == os.ModeIrregular) { // os.ModeIrregular is Junction bit in Windows
