@@ -210,46 +210,58 @@ func TestPutWritesThroughSymlinkTargetWithSymlinkAndParentTraversal(t *testing.T
 		t.Skip("creating symlinks may require extra privileges on Windows")
 	}
 
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "x", "y"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(root, "x", "y"), filepath.Join(root, "s")); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(root, "link")
-	if err := os.Symlink("s/../file", link); err != nil {
-		t.Fatal(err)
-	}
-	target := filepath.Join(root, "x", "file")
-	wrongTarget := filepath.Join(root, "file")
-	if err := os.WriteFile(target, []byte("old target"), 0o666); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(wrongTarget, []byte("wrong target"), 0o666); err != nil {
-		t.Fatal(err)
-	}
+	for _, test := range []struct {
+		name     string
+		existing bool
+	}{
+		{name: "existing target", existing: true},
+		{name: "dangling target", existing: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(root, "x", "y"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(root, "x", "y"), filepath.Join(root, "s")); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(root, "link")
+			if err := os.Symlink("s/../file", link); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(root, "x", "file")
+			wrongTarget := filepath.Join(root, "file")
+			if test.existing {
+				if err := os.WriteFile(target, []byte("old target"), 0o666); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(wrongTarget, []byte("wrong target"), 0o666); err != nil {
+				t.Fatal(err)
+			}
 
-	file := &stream.FileStream{
-		Obj:    &model.Object{Name: "link", Size: 3},
-		Reader: bytes.NewReader([]byte("new")),
-	}
-	if err := (&Local{}).Put(context.Background(), &model.Object{Path: root}, file, nil); err != nil {
-		t.Fatal(err)
-	}
-	got, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "new" {
-		t.Fatalf("resolved target = %q, want %q", got, "new")
-	}
-	got, err = os.ReadFile(wrongTarget)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "wrong target" {
-		t.Fatalf("lexical target = %q, want unchanged contents", got)
+			file := &stream.FileStream{
+				Obj:    &model.Object{Name: "link", Size: 3},
+				Reader: bytes.NewReader([]byte("new")),
+			}
+			if err := (&Local{}).Put(context.Background(), &model.Object{Path: root}, file, nil); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != "new" {
+				t.Fatalf("resolved target = %q, want %q", got, "new")
+			}
+			got, err = os.ReadFile(wrongTarget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != "wrong target" {
+				t.Fatalf("lexical target = %q, want unchanged contents", got)
+			}
+		})
 	}
 }
 
