@@ -12,6 +12,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 
 	"github.com/cloudsoda/go-smb2"
+	log "github.com/sirupsen/logrus"
 )
 
 func (d *SMB) updateLastConnTime() {
@@ -84,7 +85,18 @@ func (d *SMB) CopyFile(src, dst string) error {
 	if srcinfo, err = d.fs.Stat(src); err != nil {
 		return err
 	}
-	return d.fs.Chmod(dst, srcinfo.Mode())
+	// 先关闭写入句柄再写回权限与时间，避免 close 时时间被刷新。
+	if err = dstfd.Close(); err != nil {
+		return err
+	}
+	if err = d.fs.Chmod(dst, srcinfo.Mode()); err != nil {
+		return err
+	}
+	if err = d.fs.Chtimes(dst, srcinfo.ModTime(), srcinfo.ModTime()); err != nil {
+		// 部分服务端不允许修改时间，此时不影响复制结果，仅记录日志。
+		log.Errorf("[smb] failed to change time of %s: %s", dst, err)
+	}
+	return nil
 }
 
 // CopyDir Dir copies a whole directory recursively
@@ -115,6 +127,9 @@ func (d *SMB) CopyDir(src string, dst string) error {
 				return err
 			}
 		}
+	}
+	if err = d.fs.Chtimes(dst, srcinfo.ModTime(), srcinfo.ModTime()); err != nil {
+		log.Errorf("[smb] failed to change time of %s: %s", dst, err)
 	}
 	return nil
 }

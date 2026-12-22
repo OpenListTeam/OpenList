@@ -518,7 +518,12 @@ func (d *Local) tryCopy(srcPath, dstPath string, info os.FileInfo) error {
 	} else if info.IsDir() {
 		return d.recurAndTryCopy(srcPath, dstPath)
 	} else {
-		return tryReflinkCopy(srcPath, dstPath)
+		if err := tryReflinkCopy(srcPath, dstPath); err != nil {
+			return err
+		}
+		// reflink 克隆出来的是新文件，修改时间是当前时间，这里写回源文件的修改时间。
+		preserveModTime(dstPath, info)
+		return nil
 	}
 }
 
@@ -572,6 +577,10 @@ func (d *Local) recurAndTryCopy(srcPath, dstPath string) error {
 				return err
 			}
 		}
+	}
+	// 目录的修改时间在写入子项后会变成当前时间，最后写回源目录的时间。
+	if info, err := os.Lstat(srcPath); err == nil {
+		preserveModTime(dstPath, info)
 	}
 	return nil
 }
