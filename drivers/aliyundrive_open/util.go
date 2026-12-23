@@ -119,9 +119,15 @@ func (d *AliyundriveOpen) refreshToken(ctx context.Context, rejected string) err
 	if d.ref != nil {
 		return d.ref.refreshToken(ctx, rejected)
 	}
-	return d.renew.Do(&d.AccessToken, rejected, func() error {
-		return d.exchangeToken(ctx)
+	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
+		d.tokenMu.Lock()
+		defer d.tokenMu.Unlock()
+		if d.AccessToken != rejected {
+			return struct{}{}, nil
+		}
+		return struct{}{}, d.exchangeToken(ctx)
 	})
+	return err
 }
 
 func (d *AliyundriveOpen) exchangeToken(ctx context.Context) error {
@@ -236,7 +242,9 @@ func (d *AliyundriveOpen) getAccessToken() string {
 	if d.ref != nil {
 		return d.ref.getAccessToken()
 	}
-	return d.renew.Read(&d.AccessToken)
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken
 }
 
 // Remove duplicate files with the same name in the given directory path,

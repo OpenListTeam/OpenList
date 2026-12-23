@@ -13,7 +13,25 @@ import (
 
 // do others that not defined in Driver interface
 
-func (d *YandexDisk) refreshToken() error {
+func (d *YandexDisk) getAccessToken() string {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken
+}
+
+func (d *YandexDisk) refreshToken(rejected string) error {
+	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
+		d.tokenMu.Lock()
+		defer d.tokenMu.Unlock()
+		if d.AccessToken != rejected {
+			return struct{}{}, nil
+		}
+		return struct{}{}, d.exchangeToken()
+	})
+	return err
+}
+
+func (d *YandexDisk) exchangeToken() error {
 	// 使用在线API刷新Token，无需ClientID和ClientSecret
 	if d.UseOnlineAPI && len(d.APIAddress) > 0 {
 		u := d.APIAddress
@@ -72,7 +90,7 @@ func (d *YandexDisk) refreshToken() error {
 func (d *YandexDisk) request(pathname string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
 	u := "https://cloud-api.yandex.net/v1/disk/resources" + pathname
 	req := base.RestyClient.R()
-	accessToken := d.renew.Read(&d.AccessToken)
+	accessToken := d.getAccessToken()
 	req.SetHeader("Authorization", "OAuth "+accessToken)
 	if callback != nil {
 		callback(req)
@@ -89,7 +107,7 @@ func (d *YandexDisk) request(pathname string, method string, callback base.ReqCa
 	//log.Debug(res.String())
 	if e.Error != "" {
 		if e.Error == "UnauthorizedError" {
-			err = d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
+			err = d.refreshToken(accessToken)
 			if err != nil {
 				return nil, err
 			}

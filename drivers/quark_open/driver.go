@@ -8,6 +8,7 @@ import (
 	"hash"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
@@ -15,6 +16,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	streamPkg "github.com/OpenListTeam/OpenList/v4/internal/stream"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/avast/retry-go"
 	"github.com/go-resty/resty/v2"
@@ -23,9 +25,10 @@ import (
 type QuarkOpen struct {
 	model.Storage
 	Addition
-	renew  base.TokenRefresh
-	config driver.Config
-	conf   Conf
+	tokenMu      sync.RWMutex
+	refreshGroup singleflight.Group[struct{}]
+	config       driver.Config
+	conf         Conf
 }
 
 func (d *QuarkOpen) Config() driver.Config {

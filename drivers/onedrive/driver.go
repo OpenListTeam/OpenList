@@ -12,6 +12,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/go-resty/resty/v2"
 )
@@ -19,11 +20,12 @@ import (
 type Onedrive struct {
 	model.Storage
 	Addition
-	renew       base.TokenRefresh
-	AccessToken string
-	root        *Object
-	mutex       sync.Mutex
-	ref         *Onedrive
+	tokenMu      sync.RWMutex
+	refreshGroup singleflight.Group[struct{}]
+	AccessToken  string
+	root         *Object
+	mutex        sync.Mutex
+	ref          *Onedrive
 }
 
 func (d *Onedrive) Config() driver.Config {
@@ -41,7 +43,7 @@ func (d *Onedrive) Init(ctx context.Context) error {
 	if d.ref != nil {
 		return nil
 	}
-	return d.refreshToken()
+	return d.exchangeToken()
 }
 
 func (d *Onedrive) InitReference(refStorage driver.Driver) error {

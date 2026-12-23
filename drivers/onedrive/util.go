@@ -61,7 +61,25 @@ func (d *Onedrive) GetMetaUrl(auth bool, path string) string {
 	}
 }
 
-func (d *Onedrive) refreshToken() error {
+func (d *Onedrive) getAccessToken() string {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken
+}
+
+func (d *Onedrive) refreshToken(rejected string) error {
+	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
+		d.tokenMu.Lock()
+		defer d.tokenMu.Unlock()
+		if d.AccessToken != rejected {
+			return struct{}{}, nil
+		}
+		return struct{}{}, d.exchangeToken()
+	})
+	return err
+}
+
+func (d *Onedrive) exchangeToken() error {
 	var err error
 	for i := 0; i < 3; i++ {
 		err = d._refreshToken()
@@ -137,7 +155,7 @@ func (d *Onedrive) Request(url string, method string, callback base.ReqCallback,
 		return d.ref.Request(url, method, callback, resp)
 	}
 	req := base.RestyClient.R()
-	accessToken := d.renew.Read(&d.AccessToken)
+	accessToken := d.getAccessToken()
 	req.SetHeader("Authorization", "Bearer "+accessToken)
 	if callback != nil {
 		callback(req)
@@ -153,7 +171,7 @@ func (d *Onedrive) Request(url string, method string, callback base.ReqCallback,
 	}
 	if e.Error.Code != "" {
 		if e.Error.Code == "InvalidAuthenticationToken" && !utils.IsBool(noRetry...) {
-			err = d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
+			err = d.refreshToken(accessToken)
 			if err != nil {
 				return nil, err
 			}

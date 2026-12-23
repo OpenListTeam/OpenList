@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"sync"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/go-resty/resty/v2"
 )
@@ -17,7 +19,8 @@ import (
 type GoogleDrive struct {
 	model.Storage
 	Addition
-	renew                  base.TokenRefresh
+	tokenMu                sync.RWMutex
+	refreshGroup           singleflight.Group[struct{}]
 	AccessToken            string
 	ServiceAccountFile     int
 	ServiceAccountFileList []string
@@ -35,7 +38,7 @@ func (d *GoogleDrive) Init(ctx context.Context) error {
 	if d.ChunkSize == 0 {
 		d.ChunkSize = 5
 	}
-	return d.refreshToken()
+	return d.exchangeToken()
 }
 
 func (d *GoogleDrive) Drop(ctx context.Context) error {
@@ -61,7 +64,7 @@ func (d *GoogleDrive) Link(ctx context.Context, file model.Obj, args model.LinkA
 	link := model.Link{
 		URL: url + "&alt=media&acknowledgeAbuse=true",
 		Header: http.Header{
-			"Authorization": []string{"Bearer " + d.renew.Read(&d.AccessToken)},
+			"Authorization": []string{"Bearer " + d.getAccessToken()},
 		},
 	}
 	return &link, nil
@@ -131,7 +134,7 @@ func (d *GoogleDrive) Put(ctx context.Context, dstDir model.Obj, stream model.Fi
 		}
 		url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true"
 	}
-	accessToken := d.renew.Read(&d.AccessToken)
+	accessToken := d.getAccessToken()
 	req := base.NoRedirectClient.R().
 		SetHeaders(map[string]string{
 			"Authorization":           "Bearer " + accessToken,
@@ -149,7 +152,7 @@ func (d *GoogleDrive) Put(ctx context.Context, dstDir model.Obj, stream model.Fi
 	}
 	if e.Error.Code != 0 {
 		if e.Error.Code == 401 {
-			err = d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
+			err = d.refreshToken(accessToken)
 			if err != nil {
 				return err
 			}

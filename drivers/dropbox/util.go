@@ -14,7 +14,25 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-func (d *Dropbox) refreshToken() error {
+func (d *Dropbox) getAccessToken() string {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken
+}
+
+func (d *Dropbox) refreshToken(rejected string) error {
+	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
+		d.tokenMu.Lock()
+		defer d.tokenMu.Unlock()
+		if d.AccessToken != rejected {
+			return struct{}{}, nil
+		}
+		return struct{}{}, d.exchangeToken()
+	})
+	return err
+}
+
+func (d *Dropbox) exchangeToken() error {
 	// 使用在线API刷新Token，无需ClientID和ClientSecret
 	if d.UseOnlineAPI && len(d.APIAddress) > 0 {
 		u := d.APIAddress
@@ -72,7 +90,7 @@ func (d *Dropbox) refreshToken() error {
 
 func (d *Dropbox) request(uri, method string, callback base.ReqCallback, retry ...bool) ([]byte, error) {
 	req := base.RestyClient.R()
-	accessToken := d.renew.Read(&d.AccessToken)
+	accessToken := d.getAccessToken()
 	req.SetHeader("Authorization", "Bearer "+accessToken)
 	if d.RootNamespaceId != "" {
 		apiPathRootJson, err := utils.Json.MarshalToString(map[string]interface{}{
@@ -104,7 +122,7 @@ func (d *Dropbox) request(uri, method string, callback base.ReqCallback, retry .
 			func(item string, v string) bool {
 				return strings.Contains(v, item)
 			}) || accessToken == "") {
-			err = d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
+			err = d.refreshToken(accessToken)
 			if err != nil {
 				return nil, err
 			}
@@ -174,7 +192,7 @@ func (d *Dropbox) finishUploadSession(ctx context.Context, toPath string, offset
 		return err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("Authorization", "Bearer "+d.renew.Read(&d.AccessToken))
+	req.Header.Set("Authorization", "Bearer "+d.getAccessToken())
 	if d.RootNamespaceId != "" {
 		apiPathRootJson, err := d.buildPathRootHeader()
 		if err != nil {
@@ -225,7 +243,7 @@ func (d *Dropbox) startUploadSession(ctx context.Context) (string, error) {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("Authorization", "Bearer "+d.renew.Read(&d.AccessToken))
+	req.Header.Set("Authorization", "Bearer "+d.getAccessToken())
 	if d.RootNamespaceId != "" {
 		apiPathRootJson, err := d.buildPathRootHeader()
 		if err != nil {

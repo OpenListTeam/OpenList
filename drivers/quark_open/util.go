@@ -48,7 +48,7 @@ func (d *QuarkOpen) request(ctx context.Context, pathname string, method string,
 		"x-pan-token":     token,
 		"x-pan-client-id": d.Addition.AppID,
 	})
-	accessToken := d.renew.Read(&d.AccessToken)
+	accessToken := d.getAccessToken()
 	req.SetQueryParams(map[string]string{
 		"req_id":       reqID,
 		"access_token": accessToken,
@@ -68,7 +68,7 @@ func (d *QuarkOpen) request(ctx context.Context, pathname string, method string,
 	// 判断 是否需要 刷新 access_token
 	if e.Status == -1 && (e.Errno == 11001 || (e.Errno == 14001 && strings.Contains(e.ErrorInfo, "access_token"))) {
 		// token 过期
-		err = d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
+		err = d.refreshToken(accessToken)
 		if err != nil {
 			return nil, err
 		}
@@ -417,7 +417,25 @@ func (d *QuarkOpen) generateReqSign(method string, pathname string, signKey stri
 	return timestamp, xPanToken, reqID
 }
 
-func (d *QuarkOpen) refreshToken() error {
+func (d *QuarkOpen) getAccessToken() string {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken
+}
+
+func (d *QuarkOpen) refreshToken(rejected string) error {
+	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
+		d.tokenMu.Lock()
+		defer d.tokenMu.Unlock()
+		if d.AccessToken != rejected {
+			return struct{}{}, nil
+		}
+		return struct{}{}, d.exchangeToken()
+	})
+	return err
+}
+
+func (d *QuarkOpen) exchangeToken() error {
 	refresh, access, err := d._refreshToken()
 	for i := 0; i < 3; i++ {
 		if err == nil {
@@ -467,5 +485,5 @@ func (d *QuarkOpen) _refreshToken() (string, string, error) {
 // 生成认证 Cookie
 func (d *QuarkOpen) generateAuthCookie() string {
 	return fmt.Sprintf("x_pan_client_id=%s; x_pan_access_token=%s",
-		d.Addition.AppID, d.renew.Read(&d.AccessToken))
+		d.Addition.AppID, d.getAccessToken())
 }

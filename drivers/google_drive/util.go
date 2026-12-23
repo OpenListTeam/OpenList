@@ -48,7 +48,25 @@ type googleDriveServiceAccount struct {
 	// ClientX509CertURL       string `json:"client_x509_cert_url"`
 }
 
-func (d *GoogleDrive) refreshToken() error {
+func (d *GoogleDrive) getAccessToken() string {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken
+}
+
+func (d *GoogleDrive) refreshToken(rejected string) error {
+	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
+		d.tokenMu.Lock()
+		defer d.tokenMu.Unlock()
+		if d.AccessToken != rejected {
+			return struct{}{}, nil
+		}
+		return struct{}{}, d.exchangeToken()
+	})
+	return err
+}
+
+func (d *GoogleDrive) exchangeToken() error {
 	// 使用在线API刷新Token，无需ClientID和ClientSecret
 	if d.UseOnlineAPI && len(d.APIAddress) > 0 {
 		u := d.APIAddress
@@ -200,7 +218,7 @@ func (d *GoogleDrive) refreshToken() error {
 
 func (d *GoogleDrive) request(url string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
 	req := base.RestyClient.R()
-	accessToken := d.renew.Read(&d.AccessToken)
+	accessToken := d.getAccessToken()
 	req.SetHeader("Authorization", "Bearer "+accessToken)
 	req.SetQueryParam("includeItemsFromAllDrives", "true")
 	req.SetQueryParam("supportsAllDrives", "true")
@@ -218,7 +236,7 @@ func (d *GoogleDrive) request(url string, method string, callback base.ReqCallba
 	}
 	if e.Error.Code != 0 {
 		if e.Error.Code == 401 {
-			err = d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
+			err = d.refreshToken(accessToken)
 			if err != nil {
 				return nil, err
 			}
@@ -358,7 +376,7 @@ func (d *GoogleDrive) chunkUpload(ctx context.Context, file model.FileStreamer, 
 			if err != nil {
 				return err
 			}
-			accessToken := d.renew.Read(&d.AccessToken)
+			accessToken := d.getAccessToken()
 			req.Header = map[string][]string{
 				"Authorization":  {"Bearer " + accessToken},
 				"Content-Length": {strconv.FormatInt(chunkSize, 10)},
@@ -374,7 +392,7 @@ func (d *GoogleDrive) chunkUpload(ctx context.Context, file model.FileStreamer, 
 			utils.Json.Unmarshal(bytes, &e)
 			if e.Error.Code != 0 {
 				if e.Error.Code == 401 {
-					err = d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
+					err = d.refreshToken(accessToken)
 					if err != nil {
 						return err
 					}

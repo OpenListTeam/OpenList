@@ -23,7 +23,25 @@ import (
 
 // do others that not defined in Driver interface
 
-func (d *BaiduNetdisk) refreshToken() error {
+func (d *BaiduNetdisk) getAccessToken() string {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken
+}
+
+func (d *BaiduNetdisk) refreshToken(rejected string) error {
+	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
+		d.tokenMu.Lock()
+		defer d.tokenMu.Unlock()
+		if d.AccessToken != rejected {
+			return struct{}{}, nil
+		}
+		return struct{}{}, d.exchangeToken()
+	})
+	return err
+}
+
+func (d *BaiduNetdisk) exchangeToken() error {
 	err := d._refreshToken()
 	if err != nil && errors.Is(err, errs.EmptyToken) {
 		err = d._refreshToken()
@@ -98,7 +116,7 @@ func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCall
 	var result []byte
 	err := retry.Do(func() error {
 		req := base.RestyClient.R()
-		accessToken := d.renew.Read(&d.AccessToken)
+		accessToken := d.getAccessToken()
 		req.SetQueryParam("access_token", accessToken)
 		if callback != nil {
 			callback(req)
@@ -115,7 +133,7 @@ func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCall
 		if errno != 0 {
 			if utils.SliceContains([]int{111, -6, 20016, 20017}, errno) {
 				log.Info("[baidu_netdisk] refreshing baidu_netdisk token.")
-				err2 := d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
+				err2 := d.refreshToken(accessToken)
 				if err2 != nil {
 					return retry.Unrecoverable(err2)
 				}
@@ -207,7 +225,7 @@ func (d *BaiduNetdisk) linkOfficial(file model.Obj, _ model.LinkArgs) (*model.Li
 	if err != nil {
 		return nil, err
 	}
-	u := fmt.Sprintf("%s&access_token=%s", resp.List[0].Dlink, d.renew.Read(&d.AccessToken))
+	u := fmt.Sprintf("%s&access_token=%s", resp.List[0].Dlink, d.getAccessToken())
 	res, err := base.NoRedirectClient.R().SetHeader("User-Agent", "pan.baidu.com").Head(u)
 	if err != nil {
 		return nil, err

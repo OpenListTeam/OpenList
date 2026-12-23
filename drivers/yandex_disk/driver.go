@@ -5,10 +5,12 @@ import (
 	"net/http"
 	"path"
 	"strconv"
+	"sync"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/go-resty/resty/v2"
 )
@@ -16,8 +18,9 @@ import (
 type YandexDisk struct {
 	model.Storage
 	Addition
-	renew       base.TokenRefresh
-	AccessToken string
+	tokenMu      sync.RWMutex
+	refreshGroup singleflight.Group[struct{}]
+	AccessToken  string
 }
 
 func (d *YandexDisk) Config() driver.Config {
@@ -29,7 +32,7 @@ func (d *YandexDisk) GetAddition() driver.Additional {
 }
 
 func (d *YandexDisk) Init(ctx context.Context) error {
-	return d.refreshToken()
+	return d.exchangeToken()
 }
 
 func (d *YandexDisk) Drop(ctx context.Context) error {
