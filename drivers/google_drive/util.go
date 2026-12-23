@@ -406,9 +406,6 @@ func (d *GoogleDrive) chunkUpload(ctx context.Context, file model.FileStreamer, 
 			if e.Error.Code != 0 {
 				if e.Error.Code == 401 {
 					err = d.refreshToken(accessToken, group)
-					if err == context.Canceled {
-						return retry.Unrecoverable(err)
-					}
 					if err != nil {
 						return err
 					}

@@ -123,27 +123,25 @@ func (d *AliyundriveOpen) refreshToken(ctx context.Context, rejected string, gro
 	if group == nil {
 		return context.Canceled
 	}
-	result := group.DoChan(rejected, func() (struct{}, error) {
+	_, err, _ := group.Do(rejected, func() (struct{}, error) {
 		d.refreshMu.Lock()
 		defer d.refreshMu.Unlock()
 		d.tokenMu.RLock()
 		current := d.refreshGroup
-		changed := current == group && d.AccessToken != rejected
+		token := d.AccessToken
 		d.tokenMu.RUnlock()
 		if current != group {
 			return struct{}{}, context.Canceled
 		}
-		if changed {
+		if token != rejected {
 			return struct{}{}, nil
 		}
 		return struct{}{}, d.exchangeToken(context.WithoutCancel(ctx))
 	})
-	select {
-	case res := <-result:
-		return res.Err
-	case <-ctx.Done():
-		return ctx.Err()
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return cancelErr
 	}
+	return err
 }
 
 func (d *AliyundriveOpen) exchangeToken(ctx context.Context) error {
@@ -167,34 +165,20 @@ func (d *AliyundriveOpen) exchangeToken(ctx context.Context) error {
 	return nil
 }
 
-type tokenBinding struct {
-	mount *singleflight.Group[struct{}]
-	owner *singleflight.Group[struct{}]
-}
-
-func (d *AliyundriveOpen) request(ctx context.Context, limitTy limiterType, uri, method string, callback base.ReqCallback) ([]byte, error) {
-	b, err, _ := d.requestReturnErrResp(ctx, limitTy, uri, method, callback)
+func (d *AliyundriveOpen) request(ctx context.Context, limitTy limiterType, uri, method string, callback base.ReqCallback, retry ...bool) ([]byte, error) {
+	b, err, _ := d.requestReturnErrResp(ctx, limitTy, uri, method, callback, retry...)
 	return b, err
 }
 
-func (d *AliyundriveOpen) requestReturnErrResp(ctx context.Context, limitTy limiterType, uri, method string, callback base.ReqCallback, retry ...tokenBinding) ([]byte, error, *ErrResp) {
-	owner, accessToken, binding := d.tokenSnapshot()
-	if len(retry) > 0 && retry[0] != binding {
-		return nil, context.Canceled, nil
-	}
+func (d *AliyundriveOpen) requestReturnErrResp(ctx context.Context, limitTy limiterType, uri, method string, callback base.ReqCallback, retry ...bool) ([]byte, error, *ErrResp) {
 	req := base.RestyClient.R()
+	owner, accessToken, group := d.tokenSnapshot()
 	req.SetHeader("Authorization", "Bearer "+accessToken)
 	if method == http.MethodPost {
 		req.SetHeader("Content-Type", "application/json")
 	}
 	if callback != nil {
-		d.tokenMu.RLock()
-		if d.refreshGroup != binding.mount {
-			d.tokenMu.RUnlock()
-			return nil, context.Canceled, nil
-		}
 		callback(req)
-		d.tokenMu.RUnlock()
 	}
 	var e ErrResp
 	req.SetError(&e)
@@ -209,23 +193,14 @@ func (d *AliyundriveOpen) requestReturnErrResp(ctx context.Context, limitTy limi
 		}
 		return nil, err, nil
 	}
+	isRetry := len(retry) > 0 && retry[0]
 	if e.Code != "" {
-		if len(retry) == 0 && (utils.SliceContains([]string{"AccessTokenInvalid", "AccessTokenExpired", "I400JD"}, e.Code) || accessToken == "") {
-			d.tokenMu.RLock()
-			current := d.refreshGroup
-			d.tokenMu.RUnlock()
-			if current != binding.mount {
-				return nil, context.Canceled, nil
-			}
-			if uri == getDriveInfoURI && owner == d {
-				err = d.exchangeToken(ctx)
-			} else {
-				err = owner.refreshToken(ctx, accessToken, binding.owner)
-			}
+		if !isRetry && (utils.SliceContains([]string{"AccessTokenInvalid", "AccessTokenExpired", "I400JD"}, e.Code) || accessToken == "") {
+			err = owner.refreshToken(ctx, accessToken, group)
 			if err != nil {
 				return nil, err, nil
 			}
-			return d.requestReturnErrResp(ctx, limitTy, uri, method, callback, binding)
+			return d.requestReturnErrResp(ctx, limitTy, uri, method, callback, true)
 		}
 		return nil, fmt.Errorf("%s:%s", e.Code, e.Message), &e
 	}
@@ -284,18 +259,15 @@ func (d *AliyundriveOpen) getAccessToken() string {
 	return token
 }
 
-func (d *AliyundriveOpen) tokenSnapshot() (*AliyundriveOpen, string, tokenBinding) {
+func (d *AliyundriveOpen) tokenSnapshot() (*AliyundriveOpen, string, *singleflight.Group[struct{}]) {
 	d.tokenMu.RLock()
-	ref, group := d.ref, d.refreshGroup
-	if ref == nil {
-		token := d.AccessToken
+	ref := d.ref
+	if ref != nil {
 		d.tokenMu.RUnlock()
-		return d, token, tokenBinding{mount: group, owner: group}
+		return ref.tokenSnapshot()
 	}
-	d.tokenMu.RUnlock()
-	owner, token, binding := ref.tokenSnapshot()
-	binding.mount = group
-	return owner, token, binding
+	defer d.tokenMu.RUnlock()
+	return d, d.AccessToken, d.refreshGroup
 }
 
 // Remove duplicate files with the same name in the given directory path,

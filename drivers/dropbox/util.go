@@ -9,22 +9,35 @@ import (
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/go-resty/resty/v2"
 	log "github.com/sirupsen/logrus"
 )
 
 func (d *Dropbox) getAccessToken() string {
-	d.tokenMu.RLock()
-	defer d.tokenMu.RUnlock()
-	return d.AccessToken
+	token, _ := d.tokenSnapshot()
+	return token
 }
 
-func (d *Dropbox) refreshToken(rejected string) error {
-	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
+func (d *Dropbox) tokenSnapshot() (string, *singleflight.Group[struct{}]) {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken, d.refreshGroup
+}
+
+func (d *Dropbox) refreshToken(rejected string, group *singleflight.Group[struct{}]) error {
+	if group == nil {
+		return context.Canceled
+	}
+	_, err, _ := group.Do(rejected, func() (struct{}, error) {
 		d.refreshMu.Lock()
 		defer d.refreshMu.Unlock()
-		if d.getAccessToken() != rejected {
+		token, current := d.tokenSnapshot()
+		if current != group {
+			return struct{}{}, context.Canceled
+		}
+		if token != rejected {
 			return struct{}{}, nil
 		}
 		return struct{}{}, d.exchangeToken()
@@ -93,7 +106,7 @@ func (d *Dropbox) exchangeToken() error {
 
 func (d *Dropbox) request(uri, method string, callback base.ReqCallback, retry ...bool) ([]byte, error) {
 	req := base.RestyClient.R()
-	accessToken := d.getAccessToken()
+	accessToken, group := d.tokenSnapshot()
 	req.SetHeader("Authorization", "Bearer "+accessToken)
 	if d.RootNamespaceId != "" {
 		apiPathRootJson, err := utils.Json.MarshalToString(map[string]interface{}{
@@ -125,7 +138,7 @@ func (d *Dropbox) request(uri, method string, callback base.ReqCallback, retry .
 			func(item string, v string) bool {
 				return strings.Contains(v, item)
 			}) || accessToken == "") {
-			err = d.refreshToken(accessToken)
+			err = d.refreshToken(accessToken, group)
 			if err != nil {
 				return nil, err
 			}

@@ -70,7 +70,6 @@ func (d *Onedrive) Drop(ctx context.Context) error {
 	defer d.refreshMu.Unlock()
 	d.tokenMu.Lock()
 	d.refreshGroup = nil
-	d.AccessToken = ""
 	d.tokenMu.Unlock()
 	// RootFolderPath may change before this driver instance is reinitialized.
 	d.root = nil

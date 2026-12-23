@@ -160,13 +160,13 @@ func (p *callbackPermit) release() {
 }
 
 func (d *AliyundriveOpen) callbackRegistration() *callbackRegistration {
-	d.tokenMu.RLock()
-	registration, ref := d.callback, d.ref
-	d.tokenMu.RUnlock()
-	if registration == nil && ref != nil {
-		return ref.callbackRegistration()
+	if d.callback != nil {
+		return d.callback
 	}
-	return registration
+	if d.ref != nil {
+		return d.ref.callbackRegistration()
+	}
+	return nil
 }
 
 func (d *AliyundriveOpen) callbackRangeReader(url string, size int64) stream.RangeReaderFunc {

@@ -49,7 +49,6 @@ func (d *YandexDisk) Drop(ctx context.Context) error {
 	defer d.refreshMu.Unlock()
 	d.tokenMu.Lock()
 	d.refreshGroup = nil
-	d.AccessToken = ""
 	d.tokenMu.Unlock()
 	return nil
 }

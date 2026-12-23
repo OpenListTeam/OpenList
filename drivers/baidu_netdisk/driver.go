@@ -35,7 +35,7 @@ type BaiduNetdisk struct {
 	Addition
 	tokenMu      sync.RWMutex
 	refreshMu    sync.Mutex
-	refreshGroup singleflight.Group[struct{}]
+	refreshGroup *singleflight.Group[struct{}]
 
 	uploadThread int
 	vipType      int // 会员类型，0普通用户(4G/4M)、1普通会员(10G/16M)、2超级会员(20G/32M)
@@ -52,6 +52,9 @@ func (d *BaiduNetdisk) GetAddition() driver.Additional {
 }
 
 func (d *BaiduNetdisk) Init(ctx context.Context) error {
+	d.tokenMu.Lock()
+	d.refreshGroup = new(singleflight.Group[struct{}])
+	d.tokenMu.Unlock()
 	d.uploadThread, _ = strconv.Atoi(d.UploadThread)
 	if d.uploadThread < 1 {
 		d.uploadThread, d.UploadThread = 1, "1"
@@ -75,6 +78,11 @@ func (d *BaiduNetdisk) Init(ctx context.Context) error {
 }
 
 func (d *BaiduNetdisk) Drop(ctx context.Context) error {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.tokenMu.Lock()
+	d.refreshGroup = nil
+	d.tokenMu.Unlock()
 	return nil
 }
 

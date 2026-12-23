@@ -23,7 +23,7 @@ type Dropbox struct {
 	Addition
 	tokenMu      sync.RWMutex
 	refreshMu    sync.Mutex
-	refreshGroup singleflight.Group[struct{}]
+	refreshGroup *singleflight.Group[struct{}]
 	base         string
 	contentBase  string
 }
@@ -37,6 +37,9 @@ func (d *Dropbox) GetAddition() driver.Additional {
 }
 
 func (d *Dropbox) Init(ctx context.Context) error {
+	d.tokenMu.Lock()
+	d.refreshGroup = new(singleflight.Group[struct{}])
+	d.tokenMu.Unlock()
 	query := "foo"
 	res, err := d.request("/2/check/user", http.MethodPost, func(req *resty.Request) {
 		req.SetBody(base.Json{
@@ -72,6 +75,11 @@ func (d *Dropbox) GetRootNamespaceId(ctx context.Context) (string, error) {
 }
 
 func (d *Dropbox) Drop(ctx context.Context) error {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.tokenMu.Lock()
+	d.refreshGroup = nil
+	d.tokenMu.Unlock()
 	return nil
 }
 

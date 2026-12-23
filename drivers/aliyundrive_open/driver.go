@@ -45,18 +45,17 @@ func (d *AliyundriveOpen) GetAddition() driver.Additional {
 
 func (d *AliyundriveOpen) Init(ctx context.Context) error {
 	d.CallbackConcurrency = normalizeCallbackConcurrency(d.CallbackConcurrency)
-	d.tokenMu.Lock()
 	d.limiter = getLimiterForUser(globalLimiterUserID) // First create a globally shared limiter to limit the initial requests.
-	d.tokenMu.Unlock()
 	if d.LIVPDownloadFormat == "" {
 		d.LIVPDownloadFormat = "jpeg"
 	}
 	if d.DriveType == "" {
 		d.DriveType = "default"
 	}
-	res, err := d.request(ctx, limiterOther, getDriveInfoURI, http.MethodPost, nil)
 	d.tokenMu.Lock()
-	defer d.tokenMu.Unlock()
+	d.refreshGroup = new(singleflight.Group[struct{}])
+	d.tokenMu.Unlock()
+	res, err := d.request(ctx, limiterOther, getDriveInfoURI, http.MethodPost, nil)
 	if err != nil {
 		d.limiter.free()
 		d.limiter = nil
@@ -67,7 +66,6 @@ func (d *AliyundriveOpen) Init(ctx context.Context) error {
 	d.limiter.free()
 	d.limiter = getLimiterForUser(userid) // Allocate a corresponding limiter for each user.
 	d.callback = registerCallbackLimiter(userid, d.CallbackConcurrency)
-	d.refreshGroup = new(singleflight.Group[struct{}])
 	return nil
 }
 
@@ -86,9 +84,9 @@ func (d *AliyundriveOpen) Drop(ctx context.Context) error {
 	d.refreshMu.Lock()
 	defer d.refreshMu.Unlock()
 	d.tokenMu.Lock()
-	defer d.tokenMu.Unlock()
 	d.refreshGroup = nil
 	d.ref = nil
+	d.tokenMu.Unlock()
 	if d.callback != nil {
 		d.callback.unregister()
 		d.callback = nil

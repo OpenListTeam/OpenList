@@ -27,7 +27,7 @@ type QuarkOpen struct {
 	Addition
 	tokenMu      sync.RWMutex
 	refreshMu    sync.Mutex
-	refreshGroup singleflight.Group[struct{}]
+	refreshGroup *singleflight.Group[struct{}]
 	config       driver.Config
 	conf         Conf
 }
@@ -41,6 +41,9 @@ func (d *QuarkOpen) GetAddition() driver.Additional {
 }
 
 func (d *QuarkOpen) Init(ctx context.Context) error {
+	d.tokenMu.Lock()
+	d.refreshGroup = new(singleflight.Group[struct{}])
+	d.tokenMu.Unlock()
 	var resp UserInfoResp
 
 	_, err := d.request(ctx, "/open/v1/user/info", http.MethodGet, nil, &resp)
@@ -58,6 +61,11 @@ func (d *QuarkOpen) Init(ctx context.Context) error {
 }
 
 func (d *QuarkOpen) Drop(ctx context.Context) error {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.tokenMu.Lock()
+	d.refreshGroup = nil
+	d.tokenMu.Unlock()
 	return nil
 }
 

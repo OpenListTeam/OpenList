@@ -15,6 +15,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/avast/retry-go"
 	"github.com/go-resty/resty/v2"
@@ -24,16 +25,28 @@ import (
 // do others that not defined in Driver interface
 
 func (d *BaiduNetdisk) getAccessToken() string {
-	d.tokenMu.RLock()
-	defer d.tokenMu.RUnlock()
-	return d.AccessToken
+	token, _ := d.tokenSnapshot()
+	return token
 }
 
-func (d *BaiduNetdisk) refreshToken(rejected string) error {
-	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
+func (d *BaiduNetdisk) tokenSnapshot() (string, *singleflight.Group[struct{}]) {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken, d.refreshGroup
+}
+
+func (d *BaiduNetdisk) refreshToken(rejected string, group *singleflight.Group[struct{}]) error {
+	if group == nil {
+		return context.Canceled
+	}
+	_, err, _ := group.Do(rejected, func() (struct{}, error) {
 		d.refreshMu.Lock()
 		defer d.refreshMu.Unlock()
-		if d.getAccessToken() != rejected {
+		token, current := d.tokenSnapshot()
+		if current != group {
+			return struct{}{}, context.Canceled
+		}
+		if token != rejected {
 			return struct{}{}, nil
 		}
 		return struct{}{}, d.exchangeToken()
@@ -119,7 +132,7 @@ func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCall
 	var result []byte
 	err := retry.Do(func() error {
 		req := base.RestyClient.R()
-		accessToken := d.getAccessToken()
+		accessToken, group := d.tokenSnapshot()
 		req.SetQueryParam("access_token", accessToken)
 		if callback != nil {
 			callback(req)
@@ -136,7 +149,7 @@ func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCall
 		if errno != 0 {
 			if utils.SliceContains([]int{111, -6, 20016, 20017}, errno) {
 				log.Info("[baidu_netdisk] refreshing baidu_netdisk token.")
-				err2 := d.refreshToken(accessToken)
+				err2 := d.refreshToken(accessToken, group)
 				if err2 != nil {
 					return retry.Unrecoverable(err2)
 				}
