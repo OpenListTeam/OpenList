@@ -21,6 +21,7 @@ type Onedrive struct {
 	model.Storage
 	Addition
 	tokenMu      sync.RWMutex
+	refreshMu    sync.Mutex
 	refreshGroup singleflight.Group[struct{}]
 	AccessToken  string
 	root         *Object
@@ -43,7 +44,7 @@ func (d *Onedrive) Init(ctx context.Context) error {
 	if d.ref != nil {
 		return nil
 	}
-	return d.exchangeToken()
+	return d.refreshToken(d.getAccessToken())
 }
 
 func (d *Onedrive) InitReference(refStorage driver.Driver) error {

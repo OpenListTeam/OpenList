@@ -119,15 +119,23 @@ func (d *AliyundriveOpen) refreshToken(ctx context.Context, rejected string) err
 	if d.ref != nil {
 		return d.ref.refreshToken(ctx, rejected)
 	}
-	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
-		d.tokenMu.Lock()
-		defer d.tokenMu.Unlock()
-		if d.AccessToken != rejected {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	result := d.refreshGroup.DoChan(rejected, func() (struct{}, error) {
+		d.refreshMu.Lock()
+		defer d.refreshMu.Unlock()
+		if d.getAccessToken() != rejected {
 			return struct{}{}, nil
 		}
-		return struct{}{}, d.exchangeToken(ctx)
+		return struct{}{}, d.exchangeToken(context.WithoutCancel(ctx))
 	})
-	return err
+	select {
+	case res := <-result:
+		return res.Err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (d *AliyundriveOpen) exchangeToken(ctx context.Context) error {
@@ -144,7 +152,9 @@ func (d *AliyundriveOpen) exchangeToken(ctx context.Context) error {
 		return err
 	}
 	log.Infof("[ali_open] token exchange: %s -> %s", d.RefreshToken, refresh)
+	d.tokenMu.Lock()
 	d.RefreshToken, d.AccessToken = refresh, access
+	d.tokenMu.Unlock()
 	op.MustSaveDriverStorage(d)
 	return nil
 }
@@ -180,7 +190,11 @@ func (d *AliyundriveOpen) requestReturnErrResp(ctx context.Context, limitTy limi
 	isRetry := len(retry) > 0 && retry[0]
 	if e.Code != "" {
 		if !isRetry && (utils.SliceContains([]string{"AccessTokenInvalid", "AccessTokenExpired", "I400JD"}, e.Code) || accessToken == "") {
-			err = d.refreshToken(ctx, accessToken)
+			if uri == getDriveInfoURI && d.ref == nil {
+				err = d.exchangeToken(ctx)
+			} else {
+				err = d.refreshToken(ctx, accessToken)
+			}
 			if err != nil {
 				return nil, err, nil
 			}

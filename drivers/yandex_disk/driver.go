@@ -19,6 +19,7 @@ type YandexDisk struct {
 	model.Storage
 	Addition
 	tokenMu      sync.RWMutex
+	refreshMu    sync.Mutex
 	refreshGroup singleflight.Group[struct{}]
 	AccessToken  string
 }
@@ -32,7 +33,7 @@ func (d *YandexDisk) GetAddition() driver.Additional {
 }
 
 func (d *YandexDisk) Init(ctx context.Context) error {
-	return d.exchangeToken()
+	return d.refreshToken(d.getAccessToken())
 }
 
 func (d *YandexDisk) Drop(ctx context.Context) error {

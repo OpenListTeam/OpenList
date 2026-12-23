@@ -20,6 +20,7 @@ type GoogleDrive struct {
 	model.Storage
 	Addition
 	tokenMu                sync.RWMutex
+	refreshMu              sync.Mutex
 	refreshGroup           singleflight.Group[struct{}]
 	AccessToken            string
 	ServiceAccountFile     int
@@ -38,7 +39,7 @@ func (d *GoogleDrive) Init(ctx context.Context) error {
 	if d.ChunkSize == 0 {
 		d.ChunkSize = 5
 	}
-	return d.exchangeToken()
+	return d.refreshToken(d.getAccessToken())
 }
 
 func (d *GoogleDrive) Drop(ctx context.Context) error {

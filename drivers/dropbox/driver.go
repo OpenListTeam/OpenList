@@ -22,6 +22,7 @@ type Dropbox struct {
 	model.Storage
 	Addition
 	tokenMu      sync.RWMutex
+	refreshMu    sync.Mutex
 	refreshGroup singleflight.Group[struct{}]
 	base         string
 	contentBase  string

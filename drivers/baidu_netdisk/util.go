@@ -31,9 +31,9 @@ func (d *BaiduNetdisk) getAccessToken() string {
 
 func (d *BaiduNetdisk) refreshToken(rejected string) error {
 	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
-		d.tokenMu.Lock()
-		defer d.tokenMu.Unlock()
-		if d.AccessToken != rejected {
+		d.refreshMu.Lock()
+		defer d.refreshMu.Unlock()
+		if d.getAccessToken() != rejected {
 			return struct{}{}, nil
 		}
 		return struct{}{}, d.exchangeToken()
@@ -75,8 +75,9 @@ func (d *BaiduNetdisk) _refreshToken() error {
 			}
 			return fmt.Errorf("empty token returned from official API, a wrong refresh token may have been used")
 		}
-		d.AccessToken = resp.AccessToken
-		d.RefreshToken = resp.RefreshToken
+		d.tokenMu.Lock()
+		d.AccessToken, d.RefreshToken = resp.AccessToken, resp.RefreshToken
+		d.tokenMu.Unlock()
 		op.MustSaveDriverStorage(d)
 		return nil
 	}
@@ -107,7 +108,9 @@ func (d *BaiduNetdisk) _refreshToken() error {
 	if resp.RefreshToken == "" {
 		return errs.EmptyToken
 	}
+	d.tokenMu.Lock()
 	d.AccessToken, d.RefreshToken = resp.AccessToken, resp.RefreshToken
+	d.tokenMu.Unlock()
 	op.MustSaveDriverStorage(d)
 	return nil
 }

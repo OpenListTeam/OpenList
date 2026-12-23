@@ -425,9 +425,9 @@ func (d *QuarkOpen) getAccessToken() string {
 
 func (d *QuarkOpen) refreshToken(rejected string) error {
 	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
-		d.tokenMu.Lock()
-		defer d.tokenMu.Unlock()
-		if d.AccessToken != rejected {
+		d.refreshMu.Lock()
+		defer d.refreshMu.Unlock()
+		if d.getAccessToken() != rejected {
 			return struct{}{}, nil
 		}
 		return struct{}{}, d.exchangeToken()
@@ -449,7 +449,9 @@ func (d *QuarkOpen) exchangeToken() error {
 		return err
 	}
 	log.Infof("[quark_open] token exchange: %s -> %s", d.RefreshToken, refresh)
+	d.tokenMu.Lock()
 	d.RefreshToken, d.AccessToken = refresh, access
+	d.tokenMu.Unlock()
 	op.MustSaveDriverStorage(d)
 	return nil
 }

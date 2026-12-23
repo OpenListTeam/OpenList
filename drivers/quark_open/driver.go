@@ -26,6 +26,7 @@ type QuarkOpen struct {
 	model.Storage
 	Addition
 	tokenMu      sync.RWMutex
+	refreshMu    sync.Mutex
 	refreshGroup singleflight.Group[struct{}]
 	config       driver.Config
 	conf         Conf

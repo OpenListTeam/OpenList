@@ -22,9 +22,9 @@ func (d *Dropbox) getAccessToken() string {
 
 func (d *Dropbox) refreshToken(rejected string) error {
 	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
-		d.tokenMu.Lock()
-		defer d.tokenMu.Unlock()
-		if d.AccessToken != rejected {
+		d.refreshMu.Lock()
+		defer d.refreshMu.Unlock()
+		if d.getAccessToken() != rejected {
 			return struct{}{}, nil
 		}
 		return struct{}{}, d.exchangeToken()
@@ -58,8 +58,9 @@ func (d *Dropbox) exchangeToken() error {
 			}
 			return fmt.Errorf("empty token returned from official API, a wrong refresh token may have been used")
 		}
-		d.AccessToken = resp.AccessToken
-		d.RefreshToken = resp.RefreshToken
+		d.tokenMu.Lock()
+		d.AccessToken, d.RefreshToken = resp.AccessToken, resp.RefreshToken
+		d.tokenMu.Unlock()
 		op.MustSaveDriverStorage(d)
 		return nil
 	}
@@ -83,7 +84,9 @@ func (d *Dropbox) exchangeToken() error {
 		return fmt.Errorf("failed to refresh token: %s", resp.String())
 	}
 	_ = utils.Json.UnmarshalFromString(resp.String(), &tokenResp)
+	d.tokenMu.Lock()
 	d.AccessToken = tokenResp.AccessToken
+	d.tokenMu.Unlock()
 	op.MustSaveDriverStorage(d)
 	return nil
 }

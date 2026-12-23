@@ -19,10 +19,13 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+const getDriveInfoURI = "/adrive/v1.0/user/getDriveInfo"
+
 type AliyundriveOpen struct {
 	model.Storage
 	Addition
 	tokenMu      sync.RWMutex
+	refreshMu    sync.Mutex
 	refreshGroup singleflight.Group[struct{}]
 
 	DriveId string
@@ -49,7 +52,7 @@ func (d *AliyundriveOpen) Init(ctx context.Context) error {
 	if d.DriveType == "" {
 		d.DriveType = "default"
 	}
-	res, err := d.request(ctx, limiterOther, "/adrive/v1.0/user/getDriveInfo", http.MethodPost, nil)
+	res, err := d.request(ctx, limiterOther, getDriveInfoURI, http.MethodPost, nil)
 	if err != nil {
 		d.limiter.free()
 		d.limiter = nil
@@ -73,6 +76,8 @@ func (d *AliyundriveOpen) InitReference(storage driver.Driver) error {
 }
 
 func (d *AliyundriveOpen) Drop(ctx context.Context) error {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
 	if d.callback != nil {
 		d.callback.unregister()
 		d.callback = nil

@@ -69,9 +69,9 @@ func (d *Onedrive) getAccessToken() string {
 
 func (d *Onedrive) refreshToken(rejected string) error {
 	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
-		d.tokenMu.Lock()
-		defer d.tokenMu.Unlock()
-		if d.AccessToken != rejected {
+		d.refreshMu.Lock()
+		defer d.refreshMu.Unlock()
+		if d.getAccessToken() != rejected {
 			return struct{}{}, nil
 		}
 		return struct{}{}, d.exchangeToken()
@@ -116,8 +116,9 @@ func (d *Onedrive) _refreshToken() error {
 			}
 			return fmt.Errorf("empty token returned from official API, a wrong refresh token may have been used")
 		}
-		d.AccessToken = resp.AccessToken
-		d.RefreshToken = resp.RefreshToken
+		d.tokenMu.Lock()
+		d.AccessToken, d.RefreshToken = resp.AccessToken, resp.RefreshToken
+		d.tokenMu.Unlock()
 		op.MustSaveDriverStorage(d)
 		return nil
 	}
@@ -145,7 +146,9 @@ func (d *Onedrive) _refreshToken() error {
 	if resp.RefreshToken == "" {
 		return errs.EmptyToken
 	}
+	d.tokenMu.Lock()
 	d.RefreshToken, d.AccessToken = resp.RefreshToken, resp.AccessToken
+	d.tokenMu.Unlock()
 	op.MustSaveDriverStorage(d)
 	return nil
 }
