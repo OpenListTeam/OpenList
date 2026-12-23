@@ -47,7 +47,7 @@ func (d *Open123) Init(ctx context.Context) error {
 		}
 	}
 
-	_, err := d.getAccessToken(false)
+	_, err := d.getAccessToken("")
 	if err != nil {
 		return fmt.Errorf("init get access token error: %w", err)
 	}

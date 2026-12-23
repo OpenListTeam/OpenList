@@ -19,6 +19,7 @@ import (
 type Dropbox struct {
 	model.Storage
 	Addition
+	renew       base.TokenRefresh
 	base        string
 	contentBase string
 }
@@ -198,7 +199,7 @@ func (d *Dropbox) Put(ctx context.Context, dstDir model.Obj, stream model.FileSt
 			return err
 		}
 		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("Authorization", "Bearer "+d.AccessToken)
+		req.Header.Set("Authorization", "Bearer "+d.renew.Read(&d.AccessToken))
 
 		args := UploadAppendArgs{
 			Close: false,

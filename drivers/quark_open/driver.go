@@ -23,6 +23,7 @@ import (
 type QuarkOpen struct {
 	model.Storage
 	Addition
+	renew  base.TokenRefresh
 	config driver.Config
 	conf   Conf
 }

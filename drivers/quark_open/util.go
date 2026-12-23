@@ -48,9 +48,10 @@ func (d *QuarkOpen) request(ctx context.Context, pathname string, method string,
 		"x-pan-token":     token,
 		"x-pan-client-id": d.Addition.AppID,
 	})
+	accessToken := d.renew.Read(&d.AccessToken)
 	req.SetQueryParams(map[string]string{
 		"req_id":       reqID,
-		"access_token": d.Addition.AccessToken,
+		"access_token": accessToken,
 	})
 	if callback != nil {
 		callback(req)
@@ -67,7 +68,7 @@ func (d *QuarkOpen) request(ctx context.Context, pathname string, method string,
 	// 判断 是否需要 刷新 access_token
 	if e.Status == -1 && (e.Errno == 11001 || (e.Errno == 14001 && strings.Contains(e.ErrorInfo, "access_token"))) {
 		// token 过期
-		err = d.refreshToken()
+		err = d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
 		if err != nil {
 			return nil, err
 		}
@@ -466,5 +467,5 @@ func (d *QuarkOpen) _refreshToken() (string, string, error) {
 // 生成认证 Cookie
 func (d *QuarkOpen) generateAuthCookie() string {
 	return fmt.Sprintf("x_pan_client_id=%s; x_pan_access_token=%s",
-		d.Addition.AppID, d.Addition.AccessToken)
+		d.Addition.AppID, d.renew.Read(&d.AccessToken))
 }

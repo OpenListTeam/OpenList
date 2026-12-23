@@ -19,6 +19,7 @@ import (
 type Onedrive struct {
 	model.Storage
 	Addition
+	renew       base.TokenRefresh
 	AccessToken string
 	root        *Object
 	mutex       sync.Mutex

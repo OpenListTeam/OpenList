@@ -98,7 +98,8 @@ func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCall
 	var result []byte
 	err := retry.Do(func() error {
 		req := base.RestyClient.R()
-		req.SetQueryParam("access_token", d.AccessToken)
+		accessToken := d.renew.Read(&d.AccessToken)
+		req.SetQueryParam("access_token", accessToken)
 		if callback != nil {
 			callback(req)
 		}
@@ -114,7 +115,7 @@ func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCall
 		if errno != 0 {
 			if utils.SliceContains([]int{111, -6, 20016, 20017}, errno) {
 				log.Info("[baidu_netdisk] refreshing baidu_netdisk token.")
-				err2 := d.refreshToken()
+				err2 := d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
 				if err2 != nil {
 					return retry.Unrecoverable(err2)
 				}
@@ -206,7 +207,7 @@ func (d *BaiduNetdisk) linkOfficial(file model.Obj, _ model.LinkArgs) (*model.Li
 	if err != nil {
 		return nil, err
 	}
-	u := fmt.Sprintf("%s&access_token=%s", resp.List[0].Dlink, d.AccessToken)
+	u := fmt.Sprintf("%s&access_token=%s", resp.List[0].Dlink, d.renew.Read(&d.AccessToken))
 	res, err := base.NoRedirectClient.R().SetHeader("User-Agent", "pan.baidu.com").Head(u)
 	if err != nil {
 		return nil, err

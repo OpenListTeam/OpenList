@@ -200,7 +200,8 @@ func (d *GoogleDrive) refreshToken() error {
 
 func (d *GoogleDrive) request(url string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
 	req := base.RestyClient.R()
-	req.SetHeader("Authorization", "Bearer "+d.AccessToken)
+	accessToken := d.renew.Read(&d.AccessToken)
+	req.SetHeader("Authorization", "Bearer "+accessToken)
 	req.SetQueryParam("includeItemsFromAllDrives", "true")
 	req.SetQueryParam("supportsAllDrives", "true")
 	if callback != nil {
@@ -217,7 +218,7 @@ func (d *GoogleDrive) request(url string, method string, callback base.ReqCallba
 	}
 	if e.Error.Code != 0 {
 		if e.Error.Code == 401 {
-			err = d.refreshToken()
+			err = d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
 			if err != nil {
 				return nil, err
 			}
@@ -357,8 +358,9 @@ func (d *GoogleDrive) chunkUpload(ctx context.Context, file model.FileStreamer, 
 			if err != nil {
 				return err
 			}
+			accessToken := d.renew.Read(&d.AccessToken)
 			req.Header = map[string][]string{
-				"Authorization":  {"Bearer " + d.AccessToken},
+				"Authorization":  {"Bearer " + accessToken},
 				"Content-Length": {strconv.FormatInt(chunkSize, 10)},
 				"Content-Range":  {fmt.Sprintf("bytes %d-%d/%d", offset, offset+chunkSize-1, file.GetSize())},
 			}
@@ -372,7 +374,7 @@ func (d *GoogleDrive) chunkUpload(ctx context.Context, file model.FileStreamer, 
 			utils.Json.Unmarshal(bytes, &e)
 			if e.Error.Code != 0 {
 				if e.Error.Code == 401 {
-					err = d.refreshToken()
+					err = d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
 					if err != nil {
 						return err
 					}

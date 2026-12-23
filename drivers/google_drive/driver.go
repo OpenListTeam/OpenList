@@ -17,6 +17,7 @@ import (
 type GoogleDrive struct {
 	model.Storage
 	Addition
+	renew                  base.TokenRefresh
 	AccessToken            string
 	ServiceAccountFile     int
 	ServiceAccountFileList []string
@@ -60,7 +61,7 @@ func (d *GoogleDrive) Link(ctx context.Context, file model.Obj, args model.LinkA
 	link := model.Link{
 		URL: url + "&alt=media&acknowledgeAbuse=true",
 		Header: http.Header{
-			"Authorization": []string{"Bearer " + d.AccessToken},
+			"Authorization": []string{"Bearer " + d.renew.Read(&d.AccessToken)},
 		},
 	}
 	return &link, nil
@@ -130,9 +131,10 @@ func (d *GoogleDrive) Put(ctx context.Context, dstDir model.Obj, stream model.Fi
 		}
 		url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true"
 	}
+	accessToken := d.renew.Read(&d.AccessToken)
 	req := base.NoRedirectClient.R().
 		SetHeaders(map[string]string{
-			"Authorization":           "Bearer " + d.AccessToken,
+			"Authorization":           "Bearer " + accessToken,
 			"X-Upload-Content-Type":   stream.GetMimetype(),
 			"X-Upload-Content-Length": strconv.FormatInt(stream.GetSize(), 10),
 		}).
@@ -147,7 +149,7 @@ func (d *GoogleDrive) Put(ctx context.Context, dstDir model.Obj, stream model.Fi
 	}
 	if e.Error.Code != 0 {
 		if e.Error.Code == 401 {
-			err = d.refreshToken()
+			err = d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
 			if err != nil {
 				return err
 			}

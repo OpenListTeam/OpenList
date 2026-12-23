@@ -72,7 +72,8 @@ func (d *YandexDisk) refreshToken() error {
 func (d *YandexDisk) request(pathname string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
 	u := "https://cloud-api.yandex.net/v1/disk/resources" + pathname
 	req := base.RestyClient.R()
-	req.SetHeader("Authorization", "OAuth "+d.AccessToken)
+	accessToken := d.renew.Read(&d.AccessToken)
+	req.SetHeader("Authorization", "OAuth "+accessToken)
 	if callback != nil {
 		callback(req)
 	}
@@ -88,7 +89,7 @@ func (d *YandexDisk) request(pathname string, method string, callback base.ReqCa
 	//log.Debug(res.String())
 	if e.Error != "" {
 		if e.Error == "UnauthorizedError" {
-			err = d.refreshToken()
+			err = d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
 			if err != nil {
 				return nil, err
 			}

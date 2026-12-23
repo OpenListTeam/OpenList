@@ -20,6 +20,7 @@ import (
 type AliyundriveOpen struct {
 	model.Storage
 	Addition
+	renew base.TokenRefresh
 
 	DriveId string
 

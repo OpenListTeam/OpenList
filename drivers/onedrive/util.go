@@ -137,7 +137,8 @@ func (d *Onedrive) Request(url string, method string, callback base.ReqCallback,
 		return d.ref.Request(url, method, callback, resp)
 	}
 	req := base.RestyClient.R()
-	req.SetHeader("Authorization", "Bearer "+d.AccessToken)
+	accessToken := d.renew.Read(&d.AccessToken)
+	req.SetHeader("Authorization", "Bearer "+accessToken)
 	if callback != nil {
 		callback(req)
 	}
@@ -152,7 +153,7 @@ func (d *Onedrive) Request(url string, method string, callback base.ReqCallback,
 	}
 	if e.Error.Code != "" {
 		if e.Error.Code == "InvalidAuthenticationToken" && !utils.IsBool(noRetry...) {
-			err = d.refreshToken()
+			err = d.renew.Do(&d.AccessToken, accessToken, d.refreshToken)
 			if err != nil {
 				return nil, err
 			}

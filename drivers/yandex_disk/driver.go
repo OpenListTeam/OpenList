@@ -16,6 +16,7 @@ import (
 type YandexDisk struct {
 	model.Storage
 	Addition
+	renew       base.TokenRefresh
 	AccessToken string
 }
 

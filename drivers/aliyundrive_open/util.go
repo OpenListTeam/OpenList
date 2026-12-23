@@ -115,10 +115,16 @@ func getSub(token string) (string, error) {
 	return utils.Json.Get(bs, "sub").ToString(), nil
 }
 
-func (d *AliyundriveOpen) refreshToken(ctx context.Context) error {
+func (d *AliyundriveOpen) refreshToken(ctx context.Context, rejected string) error {
 	if d.ref != nil {
-		return d.ref.refreshToken(ctx)
+		return d.ref.refreshToken(ctx, rejected)
 	}
+	return d.renew.Do(&d.AccessToken, rejected, func() error {
+		return d.exchangeToken(ctx)
+	})
+}
+
+func (d *AliyundriveOpen) exchangeToken(ctx context.Context) error {
 	refresh, access, err := d._refreshToken(ctx)
 	for i := 0; i < 3; i++ {
 		if err == nil {
@@ -144,8 +150,8 @@ func (d *AliyundriveOpen) request(ctx context.Context, limitTy limiterType, uri,
 
 func (d *AliyundriveOpen) requestReturnErrResp(ctx context.Context, limitTy limiterType, uri, method string, callback base.ReqCallback, retry ...bool) ([]byte, error, *ErrResp) {
 	req := base.RestyClient.R()
-	// TODO check whether access_token is expired
-	req.SetHeader("Authorization", "Bearer "+d.getAccessToken())
+	accessToken := d.getAccessToken()
+	req.SetHeader("Authorization", "Bearer "+accessToken)
 	if method == http.MethodPost {
 		req.SetHeader("Content-Type", "application/json")
 	}
@@ -167,8 +173,8 @@ func (d *AliyundriveOpen) requestReturnErrResp(ctx context.Context, limitTy limi
 	}
 	isRetry := len(retry) > 0 && retry[0]
 	if e.Code != "" {
-		if !isRetry && (utils.SliceContains([]string{"AccessTokenInvalid", "AccessTokenExpired", "I400JD"}, e.Code) || d.getAccessToken() == "") {
-			err = d.refreshToken(ctx)
+		if !isRetry && (utils.SliceContains([]string{"AccessTokenInvalid", "AccessTokenExpired", "I400JD"}, e.Code) || accessToken == "") {
+			err = d.refreshToken(ctx, accessToken)
 			if err != nil {
 				return nil, err, nil
 			}
@@ -230,7 +236,7 @@ func (d *AliyundriveOpen) getAccessToken() string {
 	if d.ref != nil {
 		return d.ref.getAccessToken()
 	}
-	return d.AccessToken
+	return d.renew.Read(&d.AccessToken)
 }
 
 // Remove duplicate files with the same name in the given directory path,
