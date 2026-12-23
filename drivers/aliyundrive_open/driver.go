@@ -26,7 +26,7 @@ type AliyundriveOpen struct {
 	Addition
 	tokenMu      sync.RWMutex
 	refreshMu    sync.Mutex
-	refreshGroup singleflight.Group[struct{}]
+	refreshGroup *singleflight.Group[struct{}]
 
 	DriveId string
 
@@ -63,13 +63,18 @@ func (d *AliyundriveOpen) Init(ctx context.Context) error {
 	d.limiter.free()
 	d.limiter = getLimiterForUser(userid) // Allocate a corresponding limiter for each user.
 	d.callback = registerCallbackLimiter(userid, d.CallbackConcurrency)
+	d.tokenMu.Lock()
+	d.refreshGroup = new(singleflight.Group[struct{}])
+	d.tokenMu.Unlock()
 	return nil
 }
 
 func (d *AliyundriveOpen) InitReference(storage driver.Driver) error {
 	refStorage, ok := storage.(*AliyundriveOpen)
 	if ok {
+		d.tokenMu.Lock()
 		d.ref = refStorage
+		d.tokenMu.Unlock()
 		return nil
 	}
 	return errs.NotSupport
@@ -78,13 +83,16 @@ func (d *AliyundriveOpen) InitReference(storage driver.Driver) error {
 func (d *AliyundriveOpen) Drop(ctx context.Context) error {
 	d.refreshMu.Lock()
 	defer d.refreshMu.Unlock()
+	d.tokenMu.Lock()
+	d.refreshGroup = nil
+	d.ref = nil
+	d.tokenMu.Unlock()
 	if d.callback != nil {
 		d.callback.unregister()
 		d.callback = nil
 	}
 	d.limiter.free()
 	d.limiter = nil
-	d.ref = nil
 	return nil
 }
 

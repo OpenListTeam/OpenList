@@ -12,6 +12,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/go-resty/resty/v2"
 	log "github.com/sirupsen/logrus"
@@ -115,17 +116,24 @@ func getSub(token string) (string, error) {
 	return utils.Json.Get(bs, "sub").ToString(), nil
 }
 
-func (d *AliyundriveOpen) refreshToken(ctx context.Context, rejected string) error {
-	if d.ref != nil {
-		return d.ref.refreshToken(ctx, rejected)
-	}
+func (d *AliyundriveOpen) refreshToken(ctx context.Context, rejected string, group *singleflight.Group[struct{}]) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	result := d.refreshGroup.DoChan(rejected, func() (struct{}, error) {
+	if group == nil {
+		return context.Canceled
+	}
+	result := group.DoChan(rejected, func() (struct{}, error) {
 		d.refreshMu.Lock()
 		defer d.refreshMu.Unlock()
-		if d.getAccessToken() != rejected {
+		d.tokenMu.RLock()
+		current := d.refreshGroup
+		changed := current == group && d.AccessToken != rejected
+		d.tokenMu.RUnlock()
+		if current != group {
+			return struct{}{}, context.Canceled
+		}
+		if changed {
 			return struct{}{}, nil
 		}
 		return struct{}{}, d.exchangeToken(context.WithoutCancel(ctx))
@@ -166,7 +174,7 @@ func (d *AliyundriveOpen) request(ctx context.Context, limitTy limiterType, uri,
 
 func (d *AliyundriveOpen) requestReturnErrResp(ctx context.Context, limitTy limiterType, uri, method string, callback base.ReqCallback, retry ...bool) ([]byte, error, *ErrResp) {
 	req := base.RestyClient.R()
-	accessToken := d.getAccessToken()
+	owner, accessToken, group := d.tokenSnapshot()
 	req.SetHeader("Authorization", "Bearer "+accessToken)
 	if method == http.MethodPost {
 		req.SetHeader("Content-Type", "application/json")
@@ -190,10 +198,10 @@ func (d *AliyundriveOpen) requestReturnErrResp(ctx context.Context, limitTy limi
 	isRetry := len(retry) > 0 && retry[0]
 	if e.Code != "" {
 		if !isRetry && (utils.SliceContains([]string{"AccessTokenInvalid", "AccessTokenExpired", "I400JD"}, e.Code) || accessToken == "") {
-			if uri == getDriveInfoURI && d.ref == nil {
+			if uri == getDriveInfoURI && owner == d {
 				err = d.exchangeToken(ctx)
 			} else {
-				err = d.refreshToken(ctx, accessToken)
+				err = owner.refreshToken(ctx, accessToken, group)
 			}
 			if err != nil {
 				return nil, err, nil
@@ -253,12 +261,19 @@ func getNowTime() (time.Time, string) {
 }
 
 func (d *AliyundriveOpen) getAccessToken() string {
-	if d.ref != nil {
-		return d.ref.getAccessToken()
-	}
+	_, token, _ := d.tokenSnapshot()
+	return token
+}
+
+func (d *AliyundriveOpen) tokenSnapshot() (*AliyundriveOpen, string, *singleflight.Group[struct{}]) {
 	d.tokenMu.RLock()
+	ref := d.ref
+	if ref != nil {
+		d.tokenMu.RUnlock()
+		return ref.tokenSnapshot()
+	}
 	defer d.tokenMu.RUnlock()
-	return d.AccessToken
+	return d, d.AccessToken, d.refreshGroup
 }
 
 // Remove duplicate files with the same name in the given directory path,
