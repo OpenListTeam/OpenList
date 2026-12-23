@@ -21,7 +21,7 @@ type GoogleDrive struct {
 	Addition
 	tokenMu                sync.RWMutex
 	refreshMu              sync.Mutex
-	refreshGroup           singleflight.Group[struct{}]
+	refreshGroup           *singleflight.Group[struct{}]
 	AccessToken            string
 	ServiceAccountFile     int
 	ServiceAccountFileList []string
@@ -39,10 +39,24 @@ func (d *GoogleDrive) Init(ctx context.Context) error {
 	if d.ChunkSize == 0 {
 		d.ChunkSize = 5
 	}
-	return d.refreshToken(d.getAccessToken())
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	if err := d.exchangeToken(); err != nil {
+		return err
+	}
+	d.tokenMu.Lock()
+	d.refreshGroup = new(singleflight.Group[struct{}])
+	d.tokenMu.Unlock()
+	return nil
 }
 
 func (d *GoogleDrive) Drop(ctx context.Context) error {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.tokenMu.Lock()
+	d.refreshGroup = nil
+	d.AccessToken = ""
+	d.tokenMu.Unlock()
 	return nil
 }
 
@@ -62,10 +76,11 @@ func (d *GoogleDrive) Link(ctx context.Context, file model.Obj, args model.LinkA
 	if err != nil {
 		return nil, err
 	}
+	accessToken, _ := d.tokenSnapshot()
 	link := model.Link{
 		URL: url + "&alt=media&acknowledgeAbuse=true",
 		Header: http.Header{
-			"Authorization": []string{"Bearer " + d.getAccessToken()},
+			"Authorization": []string{"Bearer " + accessToken},
 		},
 	}
 	return &link, nil
@@ -135,7 +150,7 @@ func (d *GoogleDrive) Put(ctx context.Context, dstDir model.Obj, stream model.Fi
 		}
 		url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true"
 	}
-	accessToken := d.getAccessToken()
+	accessToken, group := d.tokenSnapshot()
 	req := base.NoRedirectClient.R().
 		SetHeaders(map[string]string{
 			"Authorization":           "Bearer " + accessToken,
@@ -153,7 +168,7 @@ func (d *GoogleDrive) Put(ctx context.Context, dstDir model.Obj, stream model.Fi
 	}
 	if e.Error.Code != 0 {
 		if e.Error.Code == 401 {
-			err = d.refreshToken(accessToken)
+			err = d.refreshToken(accessToken, group)
 			if err != nil {
 				return err
 			}

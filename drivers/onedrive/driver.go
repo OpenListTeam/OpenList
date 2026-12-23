@@ -22,7 +22,7 @@ type Onedrive struct {
 	Addition
 	tokenMu      sync.RWMutex
 	refreshMu    sync.Mutex
-	refreshGroup singleflight.Group[struct{}]
+	refreshGroup *singleflight.Group[struct{}]
 	AccessToken  string
 	root         *Object
 	mutex        sync.Mutex
@@ -44,7 +44,15 @@ func (d *Onedrive) Init(ctx context.Context) error {
 	if d.ref != nil {
 		return nil
 	}
-	return d.refreshToken(d.getAccessToken())
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	if err := d.exchangeToken(); err != nil {
+		return err
+	}
+	d.tokenMu.Lock()
+	d.refreshGroup = new(singleflight.Group[struct{}])
+	d.tokenMu.Unlock()
+	return nil
 }
 
 func (d *Onedrive) InitReference(refStorage driver.Driver) error {
@@ -58,6 +66,12 @@ func (d *Onedrive) InitReference(refStorage driver.Driver) error {
 func (d *Onedrive) Drop(ctx context.Context) error {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.tokenMu.Lock()
+	d.refreshGroup = nil
+	d.AccessToken = ""
+	d.tokenMu.Unlock()
 	// RootFolderPath may change before this driver instance is reinitialized.
 	d.root = nil
 	d.ref = nil

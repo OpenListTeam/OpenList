@@ -14,6 +14,7 @@ import (
 
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/avast/retry-go"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
@@ -48,17 +49,24 @@ type googleDriveServiceAccount struct {
 	// ClientX509CertURL       string `json:"client_x509_cert_url"`
 }
 
-func (d *GoogleDrive) getAccessToken() string {
+func (d *GoogleDrive) tokenSnapshot() (string, *singleflight.Group[struct{}]) {
 	d.tokenMu.RLock()
 	defer d.tokenMu.RUnlock()
-	return d.AccessToken
+	return d.AccessToken, d.refreshGroup
 }
 
-func (d *GoogleDrive) refreshToken(rejected string) error {
-	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
+func (d *GoogleDrive) refreshToken(rejected string, group *singleflight.Group[struct{}]) error {
+	if group == nil {
+		return context.Canceled
+	}
+	_, err, _ := group.Do(rejected, func() (struct{}, error) {
 		d.refreshMu.Lock()
 		defer d.refreshMu.Unlock()
-		if d.getAccessToken() != rejected {
+		token, current := d.tokenSnapshot()
+		if current != group {
+			return struct{}{}, context.Canceled
+		}
+		if token != rejected {
 			return struct{}{}, nil
 		}
 		return struct{}{}, d.exchangeToken()
@@ -223,7 +231,7 @@ func (d *GoogleDrive) exchangeToken() error {
 
 func (d *GoogleDrive) request(url string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
 	req := base.RestyClient.R()
-	accessToken := d.getAccessToken()
+	accessToken, group := d.tokenSnapshot()
 	req.SetHeader("Authorization", "Bearer "+accessToken)
 	req.SetQueryParam("includeItemsFromAllDrives", "true")
 	req.SetQueryParam("supportsAllDrives", "true")
@@ -241,7 +249,7 @@ func (d *GoogleDrive) request(url string, method string, callback base.ReqCallba
 	}
 	if e.Error.Code != 0 {
 		if e.Error.Code == 401 {
-			err = d.refreshToken(accessToken)
+			err = d.refreshToken(accessToken, group)
 			if err != nil {
 				return nil, err
 			}
@@ -381,7 +389,7 @@ func (d *GoogleDrive) chunkUpload(ctx context.Context, file model.FileStreamer, 
 			if err != nil {
 				return err
 			}
-			accessToken := d.getAccessToken()
+			accessToken, group := d.tokenSnapshot()
 			req.Header = map[string][]string{
 				"Authorization":  {"Bearer " + accessToken},
 				"Content-Length": {strconv.FormatInt(chunkSize, 10)},
@@ -397,7 +405,10 @@ func (d *GoogleDrive) chunkUpload(ctx context.Context, file model.FileStreamer, 
 			utils.Json.Unmarshal(bytes, &e)
 			if e.Error.Code != 0 {
 				if e.Error.Code == 401 {
-					err = d.refreshToken(accessToken)
+					err = d.refreshToken(accessToken, group)
+					if err == context.Canceled {
+						return retry.Unrecoverable(err)
+					}
 					if err != nil {
 						return err
 					}

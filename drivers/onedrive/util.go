@@ -15,6 +15,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	streamPkg "github.com/OpenListTeam/OpenList/v4/internal/stream"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/avast/retry-go"
 	"github.com/go-resty/resty/v2"
@@ -61,17 +62,24 @@ func (d *Onedrive) GetMetaUrl(auth bool, path string) string {
 	}
 }
 
-func (d *Onedrive) getAccessToken() string {
+func (d *Onedrive) tokenSnapshot() (string, *singleflight.Group[struct{}]) {
 	d.tokenMu.RLock()
 	defer d.tokenMu.RUnlock()
-	return d.AccessToken
+	return d.AccessToken, d.refreshGroup
 }
 
-func (d *Onedrive) refreshToken(rejected string) error {
-	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
+func (d *Onedrive) refreshToken(rejected string, group *singleflight.Group[struct{}]) error {
+	if group == nil {
+		return context.Canceled
+	}
+	_, err, _ := group.Do(rejected, func() (struct{}, error) {
 		d.refreshMu.Lock()
 		defer d.refreshMu.Unlock()
-		if d.getAccessToken() != rejected {
+		token, current := d.tokenSnapshot()
+		if current != group {
+			return struct{}{}, context.Canceled
+		}
+		if token != rejected {
 			return struct{}{}, nil
 		}
 		return struct{}{}, d.exchangeToken()
@@ -158,7 +166,7 @@ func (d *Onedrive) Request(url string, method string, callback base.ReqCallback,
 		return d.ref.Request(url, method, callback, resp)
 	}
 	req := base.RestyClient.R()
-	accessToken := d.getAccessToken()
+	accessToken, group := d.tokenSnapshot()
 	req.SetHeader("Authorization", "Bearer "+accessToken)
 	if callback != nil {
 		callback(req)
@@ -174,7 +182,7 @@ func (d *Onedrive) Request(url string, method string, callback base.ReqCallback,
 	}
 	if e.Error.Code != "" {
 		if e.Error.Code == "InvalidAuthenticationToken" && !utils.IsBool(noRetry...) {
-			err = d.refreshToken(accessToken)
+			err = d.refreshToken(accessToken, group)
 			if err != nil {
 				return nil, err
 			}

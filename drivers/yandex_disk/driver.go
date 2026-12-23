@@ -20,7 +20,7 @@ type YandexDisk struct {
 	Addition
 	tokenMu      sync.RWMutex
 	refreshMu    sync.Mutex
-	refreshGroup singleflight.Group[struct{}]
+	refreshGroup *singleflight.Group[struct{}]
 	AccessToken  string
 }
 
@@ -33,10 +33,24 @@ func (d *YandexDisk) GetAddition() driver.Additional {
 }
 
 func (d *YandexDisk) Init(ctx context.Context) error {
-	return d.refreshToken(d.getAccessToken())
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	if err := d.exchangeToken(); err != nil {
+		return err
+	}
+	d.tokenMu.Lock()
+	d.refreshGroup = new(singleflight.Group[struct{}])
+	d.tokenMu.Unlock()
+	return nil
 }
 
 func (d *YandexDisk) Drop(ctx context.Context) error {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.tokenMu.Lock()
+	d.refreshGroup = nil
+	d.AccessToken = ""
+	d.tokenMu.Unlock()
 	return nil
 }
 

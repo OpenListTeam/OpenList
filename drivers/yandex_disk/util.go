@@ -1,6 +1,7 @@
 package yandex_disk
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -8,22 +9,30 @@ import (
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/go-resty/resty/v2"
 )
 
 // do others that not defined in Driver interface
 
-func (d *YandexDisk) getAccessToken() string {
+func (d *YandexDisk) tokenSnapshot() (string, *singleflight.Group[struct{}]) {
 	d.tokenMu.RLock()
 	defer d.tokenMu.RUnlock()
-	return d.AccessToken
+	return d.AccessToken, d.refreshGroup
 }
 
-func (d *YandexDisk) refreshToken(rejected string) error {
-	_, err, _ := d.refreshGroup.Do(rejected, func() (struct{}, error) {
+func (d *YandexDisk) refreshToken(rejected string, group *singleflight.Group[struct{}]) error {
+	if group == nil {
+		return context.Canceled
+	}
+	_, err, _ := group.Do(rejected, func() (struct{}, error) {
 		d.refreshMu.Lock()
 		defer d.refreshMu.Unlock()
-		if d.getAccessToken() != rejected {
+		token, current := d.tokenSnapshot()
+		if current != group {
+			return struct{}{}, context.Canceled
+		}
+		if token != rejected {
 			return struct{}{}, nil
 		}
 		return struct{}{}, d.exchangeToken()
@@ -93,7 +102,7 @@ func (d *YandexDisk) exchangeToken() error {
 func (d *YandexDisk) request(pathname string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
 	u := "https://cloud-api.yandex.net/v1/disk/resources" + pathname
 	req := base.RestyClient.R()
-	accessToken := d.getAccessToken()
+	accessToken, group := d.tokenSnapshot()
 	req.SetHeader("Authorization", "OAuth "+accessToken)
 	if callback != nil {
 		callback(req)
@@ -110,7 +119,7 @@ func (d *YandexDisk) request(pathname string, method string, callback base.ReqCa
 	//log.Debug(res.String())
 	if e.Error != "" {
 		if e.Error == "UnauthorizedError" {
-			err = d.refreshToken(accessToken)
+			err = d.refreshToken(accessToken, group)
 			if err != nil {
 				return nil, err
 			}

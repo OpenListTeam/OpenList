@@ -1,6 +1,8 @@
 package google_drive
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -9,6 +11,7 @@ import (
 	"testing/synctest"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/go-resty/resty/v2"
 )
 
@@ -36,16 +39,16 @@ func TestRefreshTokenPerStorage(t *testing.T) {
 				Request:    r,
 			}, nil
 		}))
-		first := &GoogleDrive{Addition: Addition{ClientID: "first", ClientSecret: "secret"}, AccessToken: "old"}
-		second := &GoogleDrive{Addition: Addition{ClientID: "second", ClientSecret: "secret"}, AccessToken: "old"}
+		first := &GoogleDrive{Addition: Addition{ClientID: "first", ClientSecret: "secret"}, AccessToken: "old", refreshGroup: new(singleflight.Group[struct{}])}
+		second := &GoogleDrive{Addition: Addition{ClientID: "second", ClientSecret: "secret"}, AccessToken: "old", refreshGroup: new(singleflight.Group[struct{}])}
 		results := make(chan error, 10)
 		for range cap(results) {
-			go func() { results <- first.refreshToken(first.getAccessToken()) }()
+			go func() { results <- first.refreshToken(first.tokenSnapshot()) }()
 		}
 		synctest.Wait()
-		err := second.refreshToken("old")
+		err := second.refreshToken(second.tokenSnapshot())
 		close(release)
-		if err != nil || second.getAccessToken() != "new" {
+		if token, _ := second.tokenSnapshot(); err != nil || token != "new" {
 			t.Fatalf("second storage did not refresh independently: %v", err)
 		}
 		for range cap(results) {
@@ -53,11 +56,25 @@ func TestRefreshTokenPerStorage(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := first.refreshToken("old"); err != nil {
+		token, group := first.tokenSnapshot()
+		if err := first.refreshToken("old", group); err != nil {
 			t.Fatal(err)
 		}
-		if first.getAccessToken() != "new" || calls.Load() != 2 {
+		if token != "new" || calls.Load() != 2 {
 			t.Fatalf("expected one successful refresh per storage, got %d calls", calls.Load())
+		}
+		if err := first.Drop(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		first.ClientID = "second"
+		if err := first.Init(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := first.refreshToken(token, group); !errors.Is(err, context.Canceled) {
+			t.Fatalf("old refresh returned %v, want cancellation", err)
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("expected only the new initialization to refresh, got %d calls", calls.Load())
 		}
 	})
 }
