@@ -16,15 +16,27 @@ import (
 )
 
 func TestLateRejectionAfterReinit(t *testing.T) {
+	for _, mode := range []string{"direct", "same reference", "different reference"} {
+		t.Run(mode, func(t *testing.T) {
+			testLateRejectionAfterReinit(t, mode)
+		})
+	}
+}
+
+func testLateRejectionAfterReinit(t *testing.T, mode string) {
 	started := make(chan struct{})
 	release := make(chan struct{})
-	var renewals atomic.Int32
+	var renewals, requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case getDriveInfoURI:
 			_, _ = io.WriteString(w, `{"user_id":"reinit","default_drive_id":"drive"}`)
 		case "/delayed":
+			if requests.Add(1) != 1 {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
 			close(started)
 			<-release
 			w.WriteHeader(http.StatusUnauthorized)
@@ -41,6 +53,17 @@ func TestLateRejectionAfterReinit(t *testing.T) {
 	d := &AliyundriveOpen{Addition: Addition{
 		UseOnlineAPI: true, APIAddress: server.URL + "/renewapi", AccessToken: "same",
 	}}
+	var owner *AliyundriveOpen
+	if mode != "direct" {
+		owner = &AliyundriveOpen{Addition: d.Addition}
+		if err := owner.Init(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer owner.Drop(t.Context())
+		if err := d.InitReference(owner); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := d.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -58,14 +81,29 @@ func TestLateRejectionAfterReinit(t *testing.T) {
 		close(release)
 		t.Fatal(err)
 	}
+	if mode == "different reference" {
+		owner = &AliyundriveOpen{Addition: d.Addition}
+		owner.AccessToken = "other"
+		if err := owner.Init(t.Context()); err != nil {
+			close(release)
+			t.Fatal(err)
+		}
+		defer owner.Drop(t.Context())
+	}
+	if owner != nil {
+		if err := d.InitReference(owner); err != nil {
+			close(release)
+			t.Fatal(err)
+		}
+	}
 	err := d.Init(t.Context())
 	close(release)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer d.Drop(t.Context())
-	if err := <-done; !errors.Is(err, context.Canceled) || renewals.Load() != 0 {
-		t.Fatalf("old request returned %v and triggered %d renewals", err, renewals.Load())
+	if err := <-done; !errors.Is(err, context.Canceled) || renewals.Load() != 0 || requests.Load() != 1 {
+		t.Fatalf("old request returned %v with %d renewals and %d requests", err, renewals.Load(), requests.Load())
 	}
 }
 
@@ -94,14 +132,14 @@ func TestConcurrentRefreshWithReference(t *testing.T) {
 		leader := make(chan error, 1)
 		go func() { leader <- d.refreshToken(ctx, "old", d.refreshGroup) }()
 		synctest.Wait()
-		owner, token, group := ref.tokenSnapshot()
-		if owner != d || token != "old" || group != d.refreshGroup {
+		owner, token, binding := ref.tokenSnapshot()
+		if owner != d || token != "old" || binding.owner != d.refreshGroup {
 			t.Fatal("reference did not share the active token and refresh group")
 		}
 		results := make(chan error, 10)
 		for range 5 {
 			go func() { results <- d.refreshToken(t.Context(), "old", d.refreshGroup) }()
-			go func() { results <- owner.refreshToken(t.Context(), token, group) }()
+			go func() { results <- owner.refreshToken(t.Context(), token, binding.owner) }()
 		}
 		synctest.Wait()
 		cancel()
@@ -122,6 +160,31 @@ func TestConcurrentRefreshWithReference(t *testing.T) {
 			t.Fatalf("got %d attempts, want one initial request and three retries", calls.Load())
 		}
 	})
+}
+
+func TestReferenceReadersDuringDrop(t *testing.T) {
+	owner := &AliyundriveOpen{limiter: getLimiterForUser(t.Name()), callback: &callbackRegistration{}}
+	defer owner.limiter.free()
+	ref := &AliyundriveOpen{}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			_ = ref.wait(ctx, limiterOther)
+			_ = ref.callbackRegistration()
+		}
+	}()
+	for range 100 {
+		if err := ref.InitReference(owner); err != nil {
+			t.Fatal(err)
+		}
+		if err := ref.Drop(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-done
 }
 
 func TestRefreshRateLimit(t *testing.T) {
@@ -151,8 +214,8 @@ func TestRefreshRateLimit(t *testing.T) {
 func TestLateTokenRejection(t *testing.T) {
 	d := &AliyundriveOpen{Addition: Addition{AccessToken: "new"}, refreshGroup: new(singleflight.Group[struct{}])}
 	ref := &AliyundriveOpen{ref: d}
-	owner, _, group := ref.tokenSnapshot()
-	if err := owner.refreshToken(t.Context(), "old", group); err != nil {
+	owner, _, binding := ref.tokenSnapshot()
+	if err := owner.refreshToken(t.Context(), "old", binding.owner); err != nil {
 		t.Fatal(err)
 	}
 	if ref.getAccessToken() != "new" {

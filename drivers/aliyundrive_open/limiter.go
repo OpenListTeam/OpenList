@@ -89,8 +89,11 @@ func (d *AliyundriveOpen) wait(ctx context.Context, typ limiterType) error {
 	if d == nil {
 		return fmt.Errorf("driver not init")
 	}
-	if d.ref != nil {
-		return d.ref.wait(ctx, typ) // If this is a reference driver, wait on the reference driver.
+	d.tokenMu.RLock()
+	ref, lim := d.ref, d.limiter
+	d.tokenMu.RUnlock()
+	if ref != nil {
+		return ref.wait(ctx, typ)
 	}
-	return d.limiter.wait(ctx, typ)
+	return lim.wait(ctx, typ)
 }

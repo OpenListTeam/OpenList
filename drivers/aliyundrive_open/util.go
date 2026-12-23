@@ -167,20 +167,34 @@ func (d *AliyundriveOpen) exchangeToken(ctx context.Context) error {
 	return nil
 }
 
-func (d *AliyundriveOpen) request(ctx context.Context, limitTy limiterType, uri, method string, callback base.ReqCallback, retry ...bool) ([]byte, error) {
-	b, err, _ := d.requestReturnErrResp(ctx, limitTy, uri, method, callback, retry...)
+type tokenBinding struct {
+	mount *singleflight.Group[struct{}]
+	owner *singleflight.Group[struct{}]
+}
+
+func (d *AliyundriveOpen) request(ctx context.Context, limitTy limiterType, uri, method string, callback base.ReqCallback) ([]byte, error) {
+	b, err, _ := d.requestReturnErrResp(ctx, limitTy, uri, method, callback)
 	return b, err
 }
 
-func (d *AliyundriveOpen) requestReturnErrResp(ctx context.Context, limitTy limiterType, uri, method string, callback base.ReqCallback, retry ...bool) ([]byte, error, *ErrResp) {
+func (d *AliyundriveOpen) requestReturnErrResp(ctx context.Context, limitTy limiterType, uri, method string, callback base.ReqCallback, retry ...tokenBinding) ([]byte, error, *ErrResp) {
+	owner, accessToken, binding := d.tokenSnapshot()
+	if len(retry) > 0 && retry[0] != binding {
+		return nil, context.Canceled, nil
+	}
 	req := base.RestyClient.R()
-	owner, accessToken, group := d.tokenSnapshot()
 	req.SetHeader("Authorization", "Bearer "+accessToken)
 	if method == http.MethodPost {
 		req.SetHeader("Content-Type", "application/json")
 	}
 	if callback != nil {
+		d.tokenMu.RLock()
+		if d.refreshGroup != binding.mount {
+			d.tokenMu.RUnlock()
+			return nil, context.Canceled, nil
+		}
 		callback(req)
+		d.tokenMu.RUnlock()
 	}
 	var e ErrResp
 	req.SetError(&e)
@@ -195,18 +209,23 @@ func (d *AliyundriveOpen) requestReturnErrResp(ctx context.Context, limitTy limi
 		}
 		return nil, err, nil
 	}
-	isRetry := len(retry) > 0 && retry[0]
 	if e.Code != "" {
-		if !isRetry && (utils.SliceContains([]string{"AccessTokenInvalid", "AccessTokenExpired", "I400JD"}, e.Code) || accessToken == "") {
+		if len(retry) == 0 && (utils.SliceContains([]string{"AccessTokenInvalid", "AccessTokenExpired", "I400JD"}, e.Code) || accessToken == "") {
+			d.tokenMu.RLock()
+			current := d.refreshGroup
+			d.tokenMu.RUnlock()
+			if current != binding.mount {
+				return nil, context.Canceled, nil
+			}
 			if uri == getDriveInfoURI && owner == d {
 				err = d.exchangeToken(ctx)
 			} else {
-				err = owner.refreshToken(ctx, accessToken, group)
+				err = owner.refreshToken(ctx, accessToken, binding.owner)
 			}
 			if err != nil {
 				return nil, err, nil
 			}
-			return d.requestReturnErrResp(ctx, limitTy, uri, method, callback, true)
+			return d.requestReturnErrResp(ctx, limitTy, uri, method, callback, binding)
 		}
 		return nil, fmt.Errorf("%s:%s", e.Code, e.Message), &e
 	}
@@ -265,15 +284,18 @@ func (d *AliyundriveOpen) getAccessToken() string {
 	return token
 }
 
-func (d *AliyundriveOpen) tokenSnapshot() (*AliyundriveOpen, string, *singleflight.Group[struct{}]) {
+func (d *AliyundriveOpen) tokenSnapshot() (*AliyundriveOpen, string, tokenBinding) {
 	d.tokenMu.RLock()
-	ref := d.ref
-	if ref != nil {
+	ref, group := d.ref, d.refreshGroup
+	if ref == nil {
+		token := d.AccessToken
 		d.tokenMu.RUnlock()
-		return ref.tokenSnapshot()
+		return d, token, tokenBinding{mount: group, owner: group}
 	}
-	defer d.tokenMu.RUnlock()
-	return d, d.AccessToken, d.refreshGroup
+	d.tokenMu.RUnlock()
+	owner, token, binding := ref.tokenSnapshot()
+	binding.mount = group
+	return owner, token, binding
 }
 
 // Remove duplicate files with the same name in the given directory path,
