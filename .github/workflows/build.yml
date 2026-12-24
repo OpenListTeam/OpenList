@@ -43,7 +43,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: benjlevesque/short-sha@dbe07338b37c456ce06d23409b35a56a7815eef4 # v4.0
+      - uses: benjlevesque/short-sha@927c81f2595b42017c0183c9f6f3336644908afa # v5.0
         id: short-sha
 
       - name: Setup Go
