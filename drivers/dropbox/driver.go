@@ -6,11 +6,13 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/go-resty/resty/v2"
 	log "github.com/sirupsen/logrus"
@@ -19,8 +21,11 @@ import (
 type Dropbox struct {
 	model.Storage
 	Addition
-	base        string
-	contentBase string
+	tokenMu      sync.RWMutex
+	refreshMu    sync.Mutex
+	refreshGroup *singleflight.Group[struct{}]
+	base         string
+	contentBase  string
 }
 
 func (d *Dropbox) Config() driver.Config {
@@ -32,6 +37,9 @@ func (d *Dropbox) GetAddition() driver.Additional {
 }
 
 func (d *Dropbox) Init(ctx context.Context) error {
+	d.tokenMu.Lock()
+	d.refreshGroup = new(singleflight.Group[struct{}])
+	d.tokenMu.Unlock()
 	query := "foo"
 	res, err := d.request("/2/check/user", http.MethodPost, func(req *resty.Request) {
 		req.SetBody(base.Json{
@@ -67,6 +75,11 @@ func (d *Dropbox) GetRootNamespaceId(ctx context.Context) (string, error) {
 }
 
 func (d *Dropbox) Drop(ctx context.Context) error {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.tokenMu.Lock()
+	d.refreshGroup = nil
+	d.tokenMu.Unlock()
 	return nil
 }
 
@@ -198,7 +211,7 @@ func (d *Dropbox) Put(ctx context.Context, dstDir model.Obj, stream model.FileSt
 			return err
 		}
 		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("Authorization", "Bearer "+d.AccessToken)
+		req.Header.Set("Authorization", "Bearer "+d.getAccessToken())
 
 		args := UploadAppendArgs{
 			Close: false,

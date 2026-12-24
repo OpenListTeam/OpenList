@@ -15,6 +15,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	streamPkg "github.com/OpenListTeam/OpenList/v4/internal/stream"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/avast/retry-go"
 	"github.com/go-resty/resty/v2"
@@ -61,7 +62,32 @@ func (d *Onedrive) GetMetaUrl(auth bool, path string) string {
 	}
 }
 
-func (d *Onedrive) refreshToken() error {
+func (d *Onedrive) tokenSnapshot() (string, *singleflight.Group[struct{}]) {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken, d.refreshGroup
+}
+
+func (d *Onedrive) refreshToken(rejected string, group *singleflight.Group[struct{}]) error {
+	if group == nil {
+		return context.Canceled
+	}
+	_, err, _ := group.Do(rejected, func() (struct{}, error) {
+		d.refreshMu.Lock()
+		defer d.refreshMu.Unlock()
+		token, current := d.tokenSnapshot()
+		if current != group {
+			return struct{}{}, context.Canceled
+		}
+		if token != rejected {
+			return struct{}{}, nil
+		}
+		return struct{}{}, d.exchangeToken()
+	})
+	return err
+}
+
+func (d *Onedrive) exchangeToken() error {
 	var err error
 	for i := 0; i < 3; i++ {
 		err = d._refreshToken()
@@ -98,8 +124,9 @@ func (d *Onedrive) _refreshToken() error {
 			}
 			return fmt.Errorf("empty token returned from official API, a wrong refresh token may have been used")
 		}
-		d.AccessToken = resp.AccessToken
-		d.RefreshToken = resp.RefreshToken
+		d.tokenMu.Lock()
+		d.AccessToken, d.RefreshToken = resp.AccessToken, resp.RefreshToken
+		d.tokenMu.Unlock()
 		op.MustSaveDriverStorage(d)
 		return nil
 	}
@@ -127,7 +154,9 @@ func (d *Onedrive) _refreshToken() error {
 	if resp.RefreshToken == "" {
 		return errs.EmptyToken
 	}
+	d.tokenMu.Lock()
 	d.RefreshToken, d.AccessToken = resp.RefreshToken, resp.AccessToken
+	d.tokenMu.Unlock()
 	op.MustSaveDriverStorage(d)
 	return nil
 }
@@ -137,7 +166,8 @@ func (d *Onedrive) Request(url string, method string, callback base.ReqCallback,
 		return d.ref.Request(url, method, callback, resp)
 	}
 	req := base.RestyClient.R()
-	req.SetHeader("Authorization", "Bearer "+d.AccessToken)
+	accessToken, group := d.tokenSnapshot()
+	req.SetHeader("Authorization", "Bearer "+accessToken)
 	if callback != nil {
 		callback(req)
 	}
@@ -152,7 +182,7 @@ func (d *Onedrive) Request(url string, method string, callback base.ReqCallback,
 	}
 	if e.Error.Code != "" {
 		if e.Error.Code == "InvalidAuthenticationToken" && !utils.IsBool(noRetry...) {
-			err = d.refreshToken()
+			err = d.refreshToken(accessToken, group)
 			if err != nil {
 				return nil, err
 			}

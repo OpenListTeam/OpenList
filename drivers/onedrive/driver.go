@@ -12,6 +12,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/go-resty/resty/v2"
 )
@@ -19,10 +20,13 @@ import (
 type Onedrive struct {
 	model.Storage
 	Addition
-	AccessToken string
-	root        *Object
-	mutex       sync.Mutex
-	ref         *Onedrive
+	tokenMu      sync.RWMutex
+	refreshMu    sync.Mutex
+	refreshGroup *singleflight.Group[struct{}]
+	AccessToken  string
+	root         *Object
+	mutex        sync.Mutex
+	ref          *Onedrive
 }
 
 func (d *Onedrive) Config() driver.Config {
@@ -40,7 +44,15 @@ func (d *Onedrive) Init(ctx context.Context) error {
 	if d.ref != nil {
 		return nil
 	}
-	return d.refreshToken()
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	if err := d.exchangeToken(); err != nil {
+		return err
+	}
+	d.tokenMu.Lock()
+	d.refreshGroup = new(singleflight.Group[struct{}])
+	d.tokenMu.Unlock()
+	return nil
 }
 
 func (d *Onedrive) InitReference(refStorage driver.Driver) error {
@@ -54,6 +66,11 @@ func (d *Onedrive) InitReference(refStorage driver.Driver) error {
 func (d *Onedrive) Drop(ctx context.Context) error {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.tokenMu.Lock()
+	d.refreshGroup = nil
+	d.tokenMu.Unlock()
 	// RootFolderPath may change before this driver instance is reinitialized.
 	d.root = nil
 	d.ref = nil

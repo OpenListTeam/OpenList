@@ -14,6 +14,7 @@ import (
 	stdpath "path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
@@ -23,6 +24,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/net"
 	"github.com/OpenListTeam/OpenList/v4/pkg/errgroup"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/avast/retry-go"
 	log "github.com/sirupsen/logrus"
@@ -31,6 +33,9 @@ import (
 type BaiduNetdisk struct {
 	model.Storage
 	Addition
+	tokenMu      sync.RWMutex
+	refreshMu    sync.Mutex
+	refreshGroup *singleflight.Group[struct{}]
 
 	uploadThread int
 	vipType      int // 会员类型，0普通用户(4G/4M)、1普通会员(10G/16M)、2超级会员(20G/32M)
@@ -47,6 +52,9 @@ func (d *BaiduNetdisk) GetAddition() driver.Additional {
 }
 
 func (d *BaiduNetdisk) Init(ctx context.Context) error {
+	d.tokenMu.Lock()
+	d.refreshGroup = new(singleflight.Group[struct{}])
+	d.tokenMu.Unlock()
 	d.uploadThread, _ = strconv.Atoi(d.UploadThread)
 	if d.uploadThread < 1 {
 		d.uploadThread, d.UploadThread = 1, "1"
@@ -70,6 +78,11 @@ func (d *BaiduNetdisk) Init(ctx context.Context) error {
 }
 
 func (d *BaiduNetdisk) Drop(ctx context.Context) error {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.tokenMu.Lock()
+	d.refreshGroup = nil
+	d.tokenMu.Unlock()
 	return nil
 }
 
@@ -273,7 +286,7 @@ func (d *BaiduNetdisk) Put(ctx context.Context, dstDir model.Obj, stream model.F
 	ctime := stream.CreateTime().Unix()
 
 	// step.1 尝试读取已保存进度
-	precreateResp, ok := base.GetUploadProgress[*PrecreateResp](d, d.AccessToken, contentMd5)
+	precreateResp, ok := base.GetUploadProgress[*PrecreateResp](d, d.getAccessToken(), contentMd5)
 	if !ok {
 		// 没有进度，走预上传
 		precreateResp, err = d.precreate(ctx, path, streamSize, blockListStr, contentMd5, sliceMd5, ctime, mtime)
@@ -328,7 +341,7 @@ uploadLoop:
 			threadG.Go(func(ctx context.Context) error {
 				params := map[string]string{
 					"method":       "upload",
-					"access_token": d.AccessToken,
+					"access_token": d.getAccessToken(),
 					"type":         "tmpfile",
 					"path":         path,
 					"uploadid":     precreateResp.Uploadid,
@@ -353,7 +366,7 @@ uploadLoop:
 
 		// 保存进度（所有错误都会保存）
 		precreateResp.BlockList = utils.SliceFilter(precreateResp.BlockList, func(s int) bool { return s >= 0 })
-		base.SaveUploadProgress(d, precreateResp, d.AccessToken, contentMd5)
+		base.SaveUploadProgress(d, precreateResp, d.getAccessToken(), contentMd5)
 
 		if errors.Is(err, context.Canceled) {
 			return nil, err
@@ -371,7 +384,7 @@ uploadLoop:
 			precreateResp = newPre
 			precreateResp.UploadURL = ""
 			// 覆盖掉旧的进度
-			base.SaveUploadProgress(d, precreateResp, d.AccessToken, contentMd5)
+			base.SaveUploadProgress(d, precreateResp, d.getAccessToken(), contentMd5)
 			continue uploadLoop
 		}
 		return nil, err
@@ -388,7 +401,7 @@ uploadLoop:
 	newFile.Ctime = ctime
 	newFile.Mtime = mtime
 	// 上传成功清理进度
-	base.SaveUploadProgress(d, nil, d.AccessToken, contentMd5)
+	base.SaveUploadProgress(d, nil, d.getAccessToken(), contentMd5)
 	return fileToObj(newFile), nil
 }
 

@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"sync"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/go-resty/resty/v2"
 )
@@ -17,6 +19,9 @@ import (
 type GoogleDrive struct {
 	model.Storage
 	Addition
+	tokenMu                sync.RWMutex
+	refreshMu              sync.Mutex
+	refreshGroup           *singleflight.Group[struct{}]
 	AccessToken            string
 	ServiceAccountFile     int
 	ServiceAccountFileList []string
@@ -34,10 +39,23 @@ func (d *GoogleDrive) Init(ctx context.Context) error {
 	if d.ChunkSize == 0 {
 		d.ChunkSize = 5
 	}
-	return d.refreshToken()
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	if err := d.exchangeToken(); err != nil {
+		return err
+	}
+	d.tokenMu.Lock()
+	d.refreshGroup = new(singleflight.Group[struct{}])
+	d.tokenMu.Unlock()
+	return nil
 }
 
 func (d *GoogleDrive) Drop(ctx context.Context) error {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.tokenMu.Lock()
+	d.refreshGroup = nil
+	d.tokenMu.Unlock()
 	return nil
 }
 
@@ -57,10 +75,11 @@ func (d *GoogleDrive) Link(ctx context.Context, file model.Obj, args model.LinkA
 	if err != nil {
 		return nil, err
 	}
+	accessToken, _ := d.tokenSnapshot()
 	link := model.Link{
 		URL: url + "&alt=media&acknowledgeAbuse=true",
 		Header: http.Header{
-			"Authorization": []string{"Bearer " + d.AccessToken},
+			"Authorization": []string{"Bearer " + accessToken},
 		},
 	}
 	return &link, nil
@@ -130,9 +149,10 @@ func (d *GoogleDrive) Put(ctx context.Context, dstDir model.Obj, stream model.Fi
 		}
 		url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true"
 	}
+	accessToken, group := d.tokenSnapshot()
 	req := base.NoRedirectClient.R().
 		SetHeaders(map[string]string{
-			"Authorization":           "Bearer " + d.AccessToken,
+			"Authorization":           "Bearer " + accessToken,
 			"X-Upload-Content-Type":   stream.GetMimetype(),
 			"X-Upload-Content-Length": strconv.FormatInt(stream.GetSize(), 10),
 		}).
@@ -147,7 +167,7 @@ func (d *GoogleDrive) Put(ctx context.Context, dstDir model.Obj, stream model.Fi
 	}
 	if e.Error.Code != 0 {
 		if e.Error.Code == 401 {
-			err = d.refreshToken()
+			err = d.refreshToken(accessToken, group)
 			if err != nil {
 				return err
 			}

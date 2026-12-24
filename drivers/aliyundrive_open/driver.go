@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
@@ -12,14 +13,20 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/go-resty/resty/v2"
 	log "github.com/sirupsen/logrus"
 )
 
+const getDriveInfoURI = "/adrive/v1.0/user/getDriveInfo"
+
 type AliyundriveOpen struct {
 	model.Storage
 	Addition
+	tokenMu      sync.RWMutex
+	refreshMu    sync.Mutex
+	refreshGroup *singleflight.Group[struct{}]
 
 	DriveId string
 
@@ -45,7 +52,10 @@ func (d *AliyundriveOpen) Init(ctx context.Context) error {
 	if d.DriveType == "" {
 		d.DriveType = "default"
 	}
-	res, err := d.request(ctx, limiterOther, "/adrive/v1.0/user/getDriveInfo", http.MethodPost, nil)
+	d.tokenMu.Lock()
+	d.refreshGroup = new(singleflight.Group[struct{}])
+	d.tokenMu.Unlock()
+	res, err := d.request(ctx, limiterOther, getDriveInfoURI, http.MethodPost, nil)
 	if err != nil {
 		d.limiter.free()
 		d.limiter = nil
@@ -62,20 +72,27 @@ func (d *AliyundriveOpen) Init(ctx context.Context) error {
 func (d *AliyundriveOpen) InitReference(storage driver.Driver) error {
 	refStorage, ok := storage.(*AliyundriveOpen)
 	if ok {
+		d.tokenMu.Lock()
 		d.ref = refStorage
+		d.tokenMu.Unlock()
 		return nil
 	}
 	return errs.NotSupport
 }
 
 func (d *AliyundriveOpen) Drop(ctx context.Context) error {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.tokenMu.Lock()
+	d.refreshGroup = nil
+	d.ref = nil
+	d.tokenMu.Unlock()
 	if d.callback != nil {
 		d.callback.unregister()
 		d.callback = nil
 	}
 	d.limiter.free()
 	d.limiter = nil
-	d.ref = nil
 	return nil
 }
 
