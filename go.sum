@@ -394,6 +394,8 @@ github.com/go-pdfkit/pdffont v0.3.1 h1:+K7opHGRERDZ5EMkA12s1GT48t8GpncArhnyzyc5b
 github.com/go-pdfkit/pdffont v0.3.1/go.mod h1:eFJ/7t9AvcX76KY5qNJMMKetz8hUUUdVM1qSWLi3S1g=
 github.com/go-pdfkit/reader v0.6.0 h1:KAabNOYUcTlZlNBTbG9bEhWP1NiZhjuhzUdavdTdfes=
 github.com/go-pdfkit/reader v0.6.0/go.mod h1:fQFOVfCMUui1AdvD4qhimdyvvNr9KvvJ1S7IuKZjyV8=
+github.com/go-pdfkit/reader v0.24.1 h1:UfNSNChI+tTgDMerSyJQ1cUup3YaGLp4pvcdH5IcXfY=
+github.com/go-pdfkit/reader v0.24.1/go.mod h1:aNiWBqKC1okVwZejagS3vgE18gc3hTw2c5VCi1LN/Sw=
 github.com/go-pdfkit/render v0.60.0 h1:YJpcA47fDedQX+RMLoe4V2004GdGCegOe+g0bOxRPuU=
 github.com/go-pdfkit/render v0.60.0/go.mod h1:wVfQmpHJpjM3rP3LLq08Y1Q8aVqOqtunPw7rIYtjx2k=
 github.com/go-playground/assert/v2 v2.2.0 h1:JvknZsQTYeFEAhQwI4qEt9cyV5ONwRHC+lYKSsYSR8s=
