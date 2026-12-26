@@ -1,5 +1,5 @@
 ### Default image is base. You can add other support by modifying BASE_IMAGE_TAG. The following parameters are supported: base (default), aria2, ffmpeg, aio
-ARG BASE_IMAGE_TAG=base@sha256:c34895db036a4bb64ea329330b38ab80a419d9416857bc09cbc955cfb249dca8
+ARG BASE_IMAGE_TAG=base@sha256:caf89d927b51541eaa0865a65f54ef53300a0b61c00d5f0561c909a2a762c859
 
 FROM alpine:edge AS builder
 LABEL stage=go-builder
