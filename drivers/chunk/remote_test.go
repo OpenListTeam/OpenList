@@ -3,6 +3,7 @@ package chunk
 import (
 	"bytes"
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -29,7 +30,8 @@ func registerTestRemotes() {
 	op.RegisterDriver(func() driver.Driver { return &localCached{} })
 }
 
-// localNoFolderRename is Local refusing to rename folders, as Lanzou does.
+// localNoFolderRename is Local refusing to rename folders, as Lanzou does, and
+// writing a file in place, as FTP does: a failed upload leaves it cut short.
 type localNoFolderRename struct{ local.Local }
 
 func (d *localNoFolderRename) Config() driver.Config {
@@ -43,6 +45,15 @@ func (d *localNoFolderRename) Rename(ctx context.Context, srcObj model.Obj, newN
 		return errs.NotSupport
 	}
 	return d.Local.Rename(ctx, srcObj, newName)
+}
+
+func (d *localNoFolderRename) Put(ctx context.Context, dstDir model.Obj, file model.FileStreamer, up driver.UpdateProgress) error {
+	f, err := os.Create(filepath.Join(dstDir.GetPath(), file.GetName()))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return utils.CopyWithCtx(ctx, f, file, file.GetSize(), up)
 }
 
 // localCached is Local with its listings cached and, as S3 or WebDAV, able to
