@@ -310,6 +310,65 @@ func TestS3MarkerCopyETag(t *testing.T) {
 	}
 }
 
+func TestS3MarkerHTTPCopyUsesExactSourceKey(t *testing.T) {
+	setupMultipartBackend(t)
+	server := newMarkerHTTPServer(t)
+	client := server.Client()
+	bucketURL := server.URL + "/mp/"
+
+	put := func(key, body string) {
+		t.Helper()
+		resp := doMarkerRequest(t, client, http.MethodPut, bucketURL+key, body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT %s status = %d, want %d", key, resp.StatusCode, http.StatusOK)
+		}
+	}
+	put("copy-empty", "")
+	put("copy-pair", "ordinary")
+	defer func() {
+		for _, key := range []string{"copy-pair/", "copy-from-empty/", "copy-from-pair/", "copy-from-marker/"} {
+			_ = deleteS3Marker("mp", key)
+		}
+	}()
+	put("copy-pair/", "")
+
+	for _, tt := range []struct {
+		src, dst string
+		status   int
+	}{
+		{"copy-empty", "copy-from-empty/", http.StatusOK},
+		{"copy-pair", "copy-from-pair/", http.StatusBadRequest},
+		{"copy-pair/", "copy-from-marker/", http.StatusOK},
+	} {
+		req, err := http.NewRequest(http.MethodPut, bucketURL+tt.dst, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Amz-Copy-Source", "/mp/"+tt.src)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil || resp.StatusCode != tt.status {
+			t.Errorf("COPY %s to %s: status = %d, want %d, body = %q, read error = %v",
+				tt.src, tt.dst, resp.StatusCode, tt.status, body, readErr)
+		}
+
+		head := doMarkerRequest(t, client, http.MethodHead, bucketURL+tt.dst, "")
+		head.Body.Close()
+		wantHead := http.StatusNotFound
+		if tt.status == http.StatusOK {
+			wantHead = http.StatusOK
+		}
+		if head.StatusCode != wantHead {
+			t.Errorf("HEAD %s status = %d, want %d", tt.dst, head.StatusCode, wantHead)
+		}
+	}
+}
+
 func newMarkerHTTPServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	handler, err := NewServer(context.Background())
