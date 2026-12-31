@@ -178,6 +178,8 @@ func (d *Alias) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([
 	// 因为alias是NoCache且Get方法不会返回NotSupport或NotImplement错误
 	// 所以这里对象不会传回到alias，也就不需要返回BalancedObjs了
 	objMap := make(map[string]model.Obj)
+	var firstErr error
+	listFailed := false
 	for _, dir := range dirs {
 		if dir == nil {
 			continue
@@ -189,6 +191,15 @@ func (d *Alias) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([
 			WithStorageDetails: args.WithStorageDetails && d.DetailsPassThrough,
 		})
 		if err != nil {
+			// 占位路径可能只在部分后端存在，缺失属于正常情况，跳过即可。
+			// 其他后端错误仍视为列表失败，不能让依赖完整列表的调用方误删数据。
+			if _, isPlaceholder := dir.(*tempObj); isPlaceholder && errs.IsObjectNotFound(err) {
+				continue
+			}
+			listFailed = true
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%w: failed list alias backend %s", err, dirPath)
+			}
 			continue
 		}
 		for _, obj := range tmp {
@@ -237,6 +248,10 @@ func (d *Alias) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([
 		if d.ExtractFolder == "" && sort.ExtractFolder != "" {
 			model.ExtractFolder(objs, sort.ExtractFolder)
 		}
+	}
+	// 只要有一个后端列表失败，就返回不完整错误，而不是静默返回部分/空结果。
+	if listFailed {
+		return nil, fmt.Errorf("%w (alias listing is incomplete, %d objs collected)", firstErr, len(objs))
 	}
 	return objs, nil
 }
