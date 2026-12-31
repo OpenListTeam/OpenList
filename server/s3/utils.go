@@ -6,15 +6,22 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"net/http"
+	"path"
+	"sort"
 	"strings"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/db"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/setting"
+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/gofakes3"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type Bucket struct {
@@ -29,7 +36,91 @@ func mapBackendError(err error) error {
 	return err
 }
 
-const emptyObjectName = "ThisIsAnEmptyFolderInTheS3Bucket"
+func s3KeyHash(bucket, key string) string {
+	return model.HashS3MarkerKey(bucket, key)
+}
+
+func getS3Marker(bucket, key string) (*model.S3Marker, error) {
+	if db.GetDb() == nil {
+		return nil, nil
+	}
+	var markers []model.S3Marker
+	if err := db.GetDb().Where("bucket = ? AND key_hash = ?", bucket, s3KeyHash(bucket, key)).Find(&markers).Error; err != nil {
+		return nil, err
+	}
+	for i := range markers {
+		if markers[i].Key == key {
+			return &markers[i], nil
+		}
+	}
+	return nil, nil
+}
+
+func listS3Markers(bucket string) ([]model.S3Marker, error) {
+	if db.GetDb() == nil {
+		return nil, nil
+	}
+	var markers []model.S3Marker
+	if err := db.GetDb().Where("bucket = ?", bucket).Find(&markers).Error; err != nil {
+		return nil, err
+	}
+	sort.Slice(markers, func(i, j int) bool { return markers[i].Key < markers[j].Key })
+	return markers, nil
+}
+
+func saveS3Marker(marker *model.S3Marker) error {
+	if db.GetDb() == nil {
+		return errs.NotImplement
+	}
+	return db.GetDb().Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "key_hash"}},
+		DoUpdates: clause.AssignmentColumns([]string{"key", "metadata", "etag", "modified"}),
+	}).Create(marker).Error
+}
+
+func deleteS3Marker(bucket, key string) error {
+	if db.GetDb() == nil {
+		return nil
+	}
+	return deleteS3MarkerQuery(db.GetDb(), bucket, key).Error
+}
+
+func deleteS3MarkerQuery(d *gorm.DB, bucket, key string) *gorm.DB {
+	return d.Where(map[string]any{"bucket": bucket, "key_hash": s3KeyHash(bucket, key), "key": key}).
+		Delete(&model.S3Marker{})
+}
+
+func decodeS3MarkerMetadata(marker *model.S3Marker) map[string]string {
+	metadata := make(map[string]string)
+	if marker != nil && marker.Metadata != "" {
+		_ = json.Unmarshal([]byte(marker.Metadata), &metadata)
+	}
+	if metadata == nil {
+		metadata = make(map[string]string)
+	}
+	return metadata
+}
+
+func s3MarkerETag(marker *model.S3Marker) string {
+	if marker.ETag == "" {
+		return emptyObjectETag
+	}
+	return marker.ETag
+}
+
+func s3MarkerMetadata(marker *model.S3Marker, objectName string) map[string]string {
+	metadata := map[string]string{
+		"Content-Disposition": utils.GenerateContentDisposition(path.Base(strings.TrimSuffix(objectName, "/"))),
+		"Content-Type":        utils.GetMimeType(objectName),
+	}
+	for key, value := range decodeS3MarkerMetadata(marker) {
+		metadata[key] = value
+	}
+	if marker != nil {
+		metadata["Last-Modified"] = marker.Modified.UTC().Format(http.TimeFormat)
+	}
+	return metadata
+}
 
 func getAndParseBuckets() ([]Bucket, error) {
 	var res []Bucket
@@ -59,7 +150,7 @@ func getDirEntries(ctx context.Context, path string) ([]model.Obj, error) {
 	if errs.IsNotFoundError(err) {
 		return nil, gofakes3.ErrNoSuchKey
 	} else if err != nil {
-		return nil, gofakes3.ErrNoSuchKey
+		return nil, err
 	}
 
 	if !fi.IsDir() {
@@ -123,12 +214,12 @@ func getFileHash(node interface{}) string {
 	return ""
 }
 
-func prefixParser(p *gofakes3.Prefix) (path, remaining string) {
+func prefixParser(p *gofakes3.Prefix) (dirPrefix, remaining string) {
 	idx := strings.LastIndexByte(p.Prefix, '/')
 	if idx < 0 {
 		return "", p.Prefix
 	}
-	return p.Prefix[:idx], p.Prefix[idx+1:]
+	return p.Prefix[:idx+1], p.Prefix[idx+1:]
 }
 
 // // FIXME this could be implemented by VFS.MkdirAll()

@@ -19,6 +19,7 @@ func NewServer(ctx context.Context) (h http.Handler, err error) {
 		// gofakes3.WithHostBucket(!opt.pathBucketMode),
 		gofakes3.WithLogger(newLogger),
 		gofakes3.WithRequestID(rand.Uint64()),
+		gofakes3.WithExactObjectKeys(true),
 		gofakes3.WithoutVersioning(),
 		gofakes3.WithV4Auth(authPairs),
 		gofakes3.WithIntegrityCheck(true), // Check Content-MD5 if supplied
