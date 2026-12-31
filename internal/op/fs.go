@@ -460,6 +460,14 @@ func Move(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 }
 
 func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string) error {
+	return renameWithExpectedID(ctx, storage, srcPath, "", dstName)
+}
+
+func RenameWithID(ctx context.Context, storage driver.Driver, srcPath, expectedID, dstName string) error {
+	return renameWithExpectedID(ctx, storage, srcPath, expectedID, dstName)
+}
+
+func renameWithExpectedID(ctx context.Context, storage driver.Driver, srcPath, expectedID, dstName string) error {
 	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
 		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
 	}
@@ -476,6 +484,9 @@ func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string)
 	}
 	oldName := srcRawObj.GetName()
 	srcObj := model.UnwrapObjName(srcRawObj)
+	if expectedID != "" && srcObj.GetID() != expectedID {
+		return errors.Errorf("source object at %s changed before rename: got id %q, want %q", srcPath, srcObj.GetID(), expectedID)
+	}
 
 	var newObj model.Obj
 	switch s := storage.(type) {

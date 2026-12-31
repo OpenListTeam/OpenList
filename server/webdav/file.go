@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
@@ -213,7 +214,157 @@ func copyMutation(ctx context.Context, dstPath, stagePath string, dstBackup *fil
 	}
 }
 
-func moveWithRollback(ctx context.Context, src, dst, dstDir, srcDir, srcName, dstName string, dstExisted bool) (*fileMutation, error) {
+// canRenameInPlace reports whether a same-directory rename of src can skip the
+// source backup. The rollback is a reverse rename, which is only safe when the
+// driver guarantees that a rename never overwrites an existing object. A
+// balanced mount picks a storage per operation, so every one behind the path
+// must give that guarantee.
+func canRenameInPlace(src string) bool {
+	storages := op.GetStoragesByPath(src)
+	for _, s := range storages {
+		if !s.Config().NoOverwriteRename {
+			return false
+		}
+	}
+	return len(storages) > 0
+}
+
+type inPlaceMove struct {
+	storage    driver.Driver
+	actualDir  string
+	srcID      string
+	dstPath    string
+	backupName string
+	backupPath string
+}
+
+// inspectDirForID bypasses dirCache so Temp entries written by op.Rename cannot
+// mask a silent no-op or a conflict-suffixed rename on the remote storage.
+func inspectDirForID(ctx context.Context, storage driver.Driver, actualDir, id, dstName string) (currentName string, dstConflict bool, err error) {
+	objs, err := op.List(stagingContext(ctx), storage, actualDir, model.ListArgs{
+		Refresh:  true,
+		SkipHook: true,
+	})
+	if err != nil {
+		return "", false, err
+	}
+	for _, obj := range objs {
+		if obj.GetID() == id {
+			currentName = obj.GetName()
+		} else if dstName != "" && obj.GetName() == dstName {
+			dstConflict = true
+		}
+	}
+	return currentName, dstConflict, nil
+}
+
+// undoInPlaceRename rolls back a rename without a source backup by tracking
+// srcID on the same storage instance, so a concurrent file at dst is never
+// renamed and uncertain states preserve the destination backup.
+func undoInPlaceRename(ctx context.Context, inPlace *inPlaceMove, srcName, dstName string) error {
+	currentName, dstOccupied, err := inspectDirForID(ctx, inPlace.storage, inPlace.actualDir, inPlace.srcID, dstName)
+	if err != nil || currentName == "" {
+		if inPlace.backupPath != "" {
+			return errors.Errorf("rename outcome unknown; the old destination is kept at %s", inPlace.backupPath)
+		}
+		if err != nil {
+			return errors.WithMessage(err, "failed to locate source object during rollback")
+		}
+		return errors.New("source object not found during rollback")
+	}
+	if currentName != srcName {
+		if err := op.RenameWithID(ctx, inPlace.storage, path.Join(inPlace.actualDir, currentName), inPlace.srcID, srcName); err != nil {
+			return errors.WithMessagef(err, "failed to rename %s back to %s", currentName, srcName)
+		}
+		currentName, dstOccupied, err = inspectDirForID(ctx, inPlace.storage, inPlace.actualDir, inPlace.srcID, dstName)
+		if err != nil || currentName != srcName {
+			if inPlace.backupPath != "" {
+				return errors.Errorf("reverse rename did not restore %s (at %q); the old destination is kept at %s", srcName, currentName, inPlace.backupPath)
+			}
+			if err != nil {
+				return errors.WithMessage(err, "failed to verify reverse rename")
+			}
+			return errors.Errorf("reverse rename left source object at %q instead of %s", currentName, srcName)
+		}
+	}
+	if inPlace.backupName == "" {
+		return nil
+	}
+	if dstOccupied {
+		return errors.Errorf("destination %s is occupied; the old destination is kept at %s", dstName, inPlace.backupPath)
+	}
+	if err := op.Rename(ctx, inPlace.storage, path.Join(inPlace.actualDir, inPlace.backupName), dstName); err != nil {
+		return errors.WithMessagef(err, "failed to restore %s from %s", inPlace.dstPath, inPlace.backupPath)
+	}
+	return nil
+}
+
+func tryMoveInPlace(ctx context.Context, src, dst, srcName, dstName string, dstExisted bool) (*fileMutation, bool, error) {
+	storage, actualSrc, err := op.GetStorageAndActualPath(src)
+	if err != nil {
+		return nil, true, err
+	}
+	srcObj, err := op.GetUnwrap(ctx, storage, actualSrc)
+	if err != nil {
+		return nil, true, err
+	}
+	srcID := srcObj.GetID()
+	if srcID == "" {
+		return nil, false, nil
+	}
+	inPlace := &inPlaceMove{
+		storage:   storage,
+		actualDir: path.Dir(actualSrc),
+		srcID:     srcID,
+		dstPath:   dst,
+	}
+	var paths []string
+	if dstExisted {
+		backupName := ".openlist-backup-" + uuid.NewString()
+		if err := op.Rename(stagingContext(ctx), storage, path.Join(inPlace.actualDir, dstName), backupName); err != nil {
+			if errs.IsNotImplementError(err) || errs.IsNotSupportError(err) {
+				return nil, false, nil
+			}
+			return nil, true, errors.WithMessage(err, "failed to rename object into rollback backup")
+		}
+		inPlace.backupName = backupName
+		inPlace.backupPath = path.Join(path.Dir(dst), backupName)
+		paths = append(paths, inPlace.backupPath)
+	}
+	mutation := &fileMutation{
+		backupPaths: paths,
+		rollback: func() error {
+			return undoInPlaceRename(context.WithoutCancel(ctx), inPlace, srcName, dstName)
+		},
+		finalize: func() {
+			if inPlace.backupName == "" {
+				return
+			}
+			actualBackup := path.Join(inPlace.actualDir, inPlace.backupName)
+			if err := op.Remove(stagingContext(context.WithoutCancel(ctx)), storage, actualBackup); err != nil && !errs.IsObjectNotFound(err) {
+				log.Warnf("failed to remove WebDAV backup %s: %v", inPlace.backupPath, err)
+			}
+		},
+	}
+	if err := op.RenameWithID(ctx, storage, actualSrc, srcID, dstName); err != nil {
+		return mutation, true, err
+	}
+	currentName, dstConflict, err := inspectDirForID(ctx, storage, inPlace.actualDir, srcID, dstName)
+	if err != nil {
+		return mutation, true, errors.WithMessage(err, "failed to verify destination object after rename")
+	}
+	if currentName != dstName || dstConflict {
+		return mutation, true, errors.Errorf("rename of %s did not land at %s (current=%q, conflict=%v)", src, dst, currentName, dstConflict)
+	}
+	return mutation, true, nil
+}
+
+func moveWithRollback(ctx context.Context, src, dst, dstDir, srcDir, srcName, dstName string, dstExisted, renameInPlace bool) (*fileMutation, error) {
+	if renameInPlace {
+		if mutation, ok, err := tryMoveInPlace(ctx, src, dst, srcName, dstName, dstExisted); ok {
+			return mutation, err
+		}
+	}
 	// Keep a source copy so a partially completed cross-storage MOVE can be undone.
 	srcBackup, err := newFileBackup(ctx, src, true)
 	if err != nil {
@@ -326,7 +477,8 @@ func moveFiles(ctx context.Context, src, dst string, overwrite bool) (status int
 	if !common.CanWrite(user, srcMeta, srcDir) || !common.CanWrite(user, dstMeta, dstDir) {
 		return http.StatusForbidden, nil
 	}
-	if _, err = fs.Get(ctx, src, &fs.GetArgs{}); err != nil {
+	srcInfo, err := fs.Get(ctx, src, &fs.GetArgs{})
+	if err != nil {
 		if errs.IsObjectNotFound(err) {
 			return http.StatusNotFound, err
 		}
@@ -352,7 +504,8 @@ func moveFiles(ctx context.Context, src, dst string, overwrite bool) (status int
 	err = runDeadPropsFileMutation(ctx,
 		func(tx *gorm.DB) error { return moveDeadProps(tx, src, dst) },
 		func() (*fileMutation, error) {
-			return moveWithRollback(ctx, src, dst, dstDir, srcDir, srcName, dstName, dstExisted && overwrite)
+			renameInPlace := srcDir == dstDir && srcName != dstName && !srcInfo.IsDir() && canRenameInPlace(src)
+			return moveWithRollback(ctx, src, dst, dstDir, srcDir, srcName, dstName, dstExisted && overwrite, renameInPlace)
 		},
 	)
 	if err != nil {
