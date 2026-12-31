@@ -16,12 +16,15 @@ type memoryFixture map[string]string
 func (fixture memoryFixture) readFile(name string) ([]byte, error) {
 	value, ok := fixture[name]
 	if !ok {
-		return nil, os.ErrNotExist
+		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrNotExist}
 	}
 	return []byte(value), nil
 }
 
 func TestPlatformMemorySnapshotCgroupV2(t *testing.T) {
+	// The true cgroup v2 root has no memory.max or memory.current. Container
+	// mount roots can expose non-root cgroups that still have these files.
+	// See https://docs.kernel.org/admin-guide/cgroup-v2.html#memory.
 	host := &MemorySnapshot{
 		Limit:     128 * gigabyte,
 		Used:      64 * gigabyte,
@@ -36,6 +39,19 @@ func TestPlatformMemorySnapshotCgroupV2(t *testing.T) {
 		wantSource    string
 	}{
 		{
+			name: "systemd service limit survives missing root memory files",
+			fixture: memoryFixture{
+				procSelfCgroup:    "0::/system.slice/openlist.service\n",
+				procSelfMountInfo: "29 23 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n",
+				"/sys/fs/cgroup/system.slice/openlist.service/memory.max":     "1073741824\n",
+				"/sys/fs/cgroup/system.slice/openlist.service/memory.current": "268435456\n",
+				"/sys/fs/cgroup/system.slice/memory.max":                      "max\n",
+			},
+			wantLimit:     gigabyte,
+			wantAvailable: 768 * megabyte,
+			wantSource:    MemorySourceCgroupV2,
+		},
+		{
 			name: "docker leaf limit",
 			fixture: memoryFixture{
 				procSelfCgroup:    "0::/docker/container-id\n",
@@ -43,7 +59,6 @@ func TestPlatformMemorySnapshotCgroupV2(t *testing.T) {
 				"/sys/fs/cgroup/docker/container-id/memory.max":     "4294967296\n",
 				"/sys/fs/cgroup/docker/container-id/memory.current": "1073741824\n",
 				"/sys/fs/cgroup/docker/memory.max":                  "max\n",
-				"/sys/fs/cgroup/memory.max":                         "max\n",
 			},
 			wantLimit:     4 * gigabyte,
 			wantAvailable: 3 * gigabyte,
@@ -57,7 +72,6 @@ func TestPlatformMemorySnapshotCgroupV2(t *testing.T) {
 				"/sys/fs/cgroup/docker/container-id/memory.max": "max\n",
 				"/sys/fs/cgroup/docker/memory.max":              "2147483648\n",
 				"/sys/fs/cgroup/docker/memory.current":          "536870912\n",
-				"/sys/fs/cgroup/memory.max":                     "max\n",
 			},
 			wantLimit:     2 * gigabyte,
 			wantAvailable: 1536 * megabyte,
@@ -72,22 +86,56 @@ func TestPlatformMemorySnapshotCgroupV2(t *testing.T) {
 				"/sys/fs/cgroup/docker/container-id/memory.current": "1073741824\n",
 				"/sys/fs/cgroup/docker/memory.max":                  "8589934592\n",
 				"/sys/fs/cgroup/docker/memory.current":              "7516192768\n",
-				"/sys/fs/cgroup/memory.max":                         "max\n",
 			},
 			wantLimit:     4 * gigabyte,
 			wantAvailable: gigabyte,
 			wantSource:    MemorySourceCgroupV2,
 		},
 		{
-			name: "unlimited falls back to host",
+			name: "root cgroup without memory files uses host memory",
 			fixture: memoryFixture{
-				procSelfCgroup:              "0::/\n",
-				procSelfMountInfo:           "29 23 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n",
-				"/sys/fs/cgroup/memory.max": "max\n",
+				procSelfCgroup:    "0::/\n",
+				procSelfMountInfo: "29 23 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n",
 			},
 			wantLimit:     host.Limit,
 			wantAvailable: host.Available,
 			wantSource:    MemorySourceHost,
+		},
+		{
+			name: "unlimited hierarchy without root memory files uses host memory",
+			fixture: memoryFixture{
+				procSelfCgroup:    "0::/system.slice/openlist.service\n",
+				procSelfMountInfo: "29 23 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n",
+				"/sys/fs/cgroup/system.slice/openlist.service/memory.max": "max\n",
+				"/sys/fs/cgroup/system.slice/memory.max":                  "max\n",
+			},
+			wantLimit:     host.Limit,
+			wantAvailable: host.Available,
+			wantSource:    MemorySourceHost,
+		},
+		{
+			name: "container namespace root retains its memory limit",
+			fixture: memoryFixture{
+				procSelfCgroup:                  "0::/\n",
+				procSelfMountInfo:               "29 23 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n",
+				"/sys/fs/cgroup/memory.max":     "1073741824\n",
+				"/sys/fs/cgroup/memory.current": "268435456\n",
+			},
+			wantLimit:     gigabyte,
+			wantAvailable: 768 * megabyte,
+			wantSource:    MemorySourceCgroupV2,
+		},
+		{
+			name: "container subtree mount root retains its memory limit",
+			fixture: memoryFixture{
+				procSelfCgroup:                  "0::/\n",
+				procSelfMountInfo:               "29 23 0:26 /docker/container-id /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n",
+				"/sys/fs/cgroup/memory.max":     "1073741824\n",
+				"/sys/fs/cgroup/memory.current": "268435456\n",
+			},
+			wantLimit:     gigabyte,
+			wantAvailable: 768 * megabyte,
+			wantSource:    MemorySourceCgroupV2,
 		},
 	}
 
@@ -176,13 +224,14 @@ func TestPlatformMemorySnapshotResolvesMountRoot(t *testing.T) {
 		procSelfMountInfo:                        "29 23 0:26 /tenant /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n",
 		"/sys/fs/cgroup/workload/memory.max":     "1073741824\n",
 		"/sys/fs/cgroup/workload/memory.current": "268435456\n",
-		"/sys/fs/cgroup/memory.max":              "max\n",
+		"/sys/fs/cgroup/memory.max":              "2147483648\n",
+		"/sys/fs/cgroup/memory.current":          "1610612736\n",
 	}
 	snapshot, err := cgroupAwareMemorySnapshot(host, nil, fixture.readFile)
 	if err != nil {
 		t.Fatalf("cgroupAwareMemorySnapshot() error = %v", err)
 	}
-	if snapshot.Limit != gigabyte || snapshot.Available != 768*megabyte || snapshot.Source != MemorySourceCgroupV2 {
+	if snapshot.Limit != gigabyte || snapshot.Available != 512*megabyte || snapshot.Source != MemorySourceCgroupV2 {
 		t.Fatalf("snapshot = %+v", snapshot)
 	}
 }
@@ -202,6 +251,56 @@ func TestPlatformMemorySnapshotFailsClosedOnCgroupReadError(t *testing.T) {
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("error = %v, want os.ErrNotExist", err)
+	}
+}
+
+func TestPlatformMemorySnapshotFailsClosedOnCgroupAncestorReadError(t *testing.T) {
+	host := &MemorySnapshot{Limit: 16 * gigabyte, Available: 8 * gigabyte, Source: MemorySourceHost}
+	fixture := memoryFixture{
+		procSelfCgroup:    "0::/system.slice/openlist.service\n",
+		procSelfMountInfo: "29 23 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n",
+		"/sys/fs/cgroup/system.slice/openlist.service/memory.max":     "1073741824\n",
+		"/sys/fs/cgroup/system.slice/openlist.service/memory.current": "268435456\n",
+		"/sys/fs/cgroup/system.slice/memory.max":                      "2147483648\n",
+		"/sys/fs/cgroup/system.slice/memory.current":                  "536870912\n",
+	}
+	tests := []struct {
+		name      string
+		file      string
+		readError error
+	}{
+		{
+			name:      "missing intermediate limit",
+			file:      "/sys/fs/cgroup/system.slice/memory.max",
+			readError: os.ErrNotExist,
+		},
+		{
+			name:      "missing intermediate usage",
+			file:      "/sys/fs/cgroup/system.slice/memory.current",
+			readError: os.ErrNotExist,
+		},
+		{
+			name:      "permission denied at root",
+			file:      "/sys/fs/cgroup/memory.max",
+			readError: os.ErrPermission,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			readFile := func(name string) ([]byte, error) {
+				if name == tt.file {
+					return nil, &os.PathError{Op: "open", Path: name, Err: tt.readError}
+				}
+				return fixture.readFile(name)
+			}
+			snapshot, err := cgroupAwareMemorySnapshot(host, nil, readFile)
+			if !errors.Is(err, tt.readError) {
+				t.Fatalf("error = %v, want %v", err, tt.readError)
+			}
+			if snapshot != (MemorySnapshot{}) {
+				t.Fatalf("snapshot = %+v, want zero value", snapshot)
+			}
+		})
 	}
 }
 
