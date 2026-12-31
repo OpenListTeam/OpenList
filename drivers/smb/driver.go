@@ -14,6 +14,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 
 	"github.com/cloudsoda/go-smb2"
+	log "github.com/sirupsen/logrus"
 )
 
 type SMB struct {
@@ -193,6 +194,18 @@ func (d *SMB) Put(ctx context.Context, dstDir model.Obj, stream model.FileStream
 	err = utils.CopyWithCtx(ctx, out, driver.NewLimitedUploadStream(ctx, stream), stream.GetSize(), up)
 	if err != nil {
 		return err
+	}
+	// 先关闭写入句柄，再通过 SMB2 SET_INFO(FileBasicInformation) 写回修改时间，
+	// 避免部分服务端在 close 时把时间刷新成当前时间。
+	err = out.Close()
+	if err != nil {
+		return err
+	}
+	if mtime := stream.ModTime(); !mtime.IsZero() {
+		if cerr := d.fs.Chtimes(fullPath, mtime, mtime); cerr != nil {
+			// 部分服务端不允许修改时间，此时不影响上传结果，仅记录日志。
+			log.Errorf("[smb] failed to change time of %s: %s", fullPath, cerr)
+		}
 	}
 	return nil
 }

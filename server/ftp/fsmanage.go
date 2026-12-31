@@ -33,10 +33,20 @@ func Mkdir(ctx context.Context, path string) error {
 	if !common.CanWrite(user, parentMeta, parentPath) {
 		return errs.PermissionDenied
 	}
+	// MKD of a path that already exists fails (550), as on other FTP servers;
+	// fs.MakeDir would report success for an existing directory.
+	if _, err := fs.Get(ctx, reqPath, &fs.GetArgs{}); err == nil {
+		return errors.New("file or directory already exists")
+	} else if !errs.IsObjectNotFound(err) {
+		return err
+	}
 	return fs.MakeDir(ctx, reqPath)
 }
 
-func Remove(ctx context.Context, path string) error {
+// Remove deletes a file or an empty directory, like os.Remove: a missing path
+// or a directory that still has entries is an error. With recursive set, a
+// directory is removed with its contents (SITE RMDIR).
+func Remove(ctx context.Context, path string, recursive bool) error {
 	user := ctx.Value(conf.UserKey).(*model.User)
 	if !user.CanRemove() || !user.CanFTPManage() {
 		return errs.PermissionDenied
@@ -54,6 +64,25 @@ func Remove(ctx context.Context, path string) error {
 	}
 	if err = RemoveStage(reqPath); !errors.Is(err, errs.ObjectNotFound) {
 		return err
+	}
+	obj, err := fs.Get(ctx, reqPath, &fs.GetArgs{})
+	if err != nil {
+		return err
+	}
+	if obj.IsDir() && !recursive {
+		// fs.List leaves out entries the user cannot read or that are hidden,
+		// so ask the storage itself whether the directory is empty.
+		storage, actualPath, err := op.GetStorageAndActualPath(reqPath)
+		if err != nil {
+			return err
+		}
+		entries, err := op.List(ctx, storage, actualPath, model.ListArgs{ReqPath: reqPath, Refresh: true})
+		if err != nil {
+			return err
+		}
+		if len(entries) > 0 {
+			return errors.New("directory not empty")
+		}
 	}
 	return fs.Remove(ctx, reqPath)
 }
