@@ -95,13 +95,13 @@ func (b *s3Backend) ListBucket(ctx context.Context, bucketName string, prefix *g
 		prefix.HasDelimiter = false
 	}
 
-	path, remaining := prefixParser(prefix)
+	dirPrefix, remaining := prefixParser(prefix)
 
 	markers, err := listS3Markers(bucketName)
 	if err != nil {
 		return nil, err
 	}
-	response, err := b.listPageWithMarkers(ctx, bucketPath, path, remaining, prefix.HasDelimiter, page, markers)
+	response, err := b.listPageWithMarkers(ctx, bucketPath, dirPrefix, remaining, prefix.HasDelimiter, page, markers)
 	if err == gofakes3.ErrNoSuchKey {
 		// AWS just returns an empty list
 		response = gofakes3.NewObjectList()

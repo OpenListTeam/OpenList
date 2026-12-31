@@ -231,12 +231,12 @@ func getFileHash(node interface{}) string {
 	return ""
 }
 
-func prefixParser(p *gofakes3.Prefix) (path, remaining string) {
+func prefixParser(p *gofakes3.Prefix) (dirPrefix, remaining string) {
 	idx := strings.LastIndexByte(p.Prefix, '/')
 	if idx < 0 {
 		return "", p.Prefix
 	}
-	return p.Prefix[:idx], p.Prefix[idx+1:]
+	return p.Prefix[:idx+1], p.Prefix[idx+1:]
 }
 
 // // FIXME this could be implemented by VFS.MkdirAll()

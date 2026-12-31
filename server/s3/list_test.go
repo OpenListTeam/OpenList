@@ -22,7 +22,7 @@ func TestListPagePropagatesReadErrorWithMarkers(t *testing.T) {
 		},
 	}
 
-	_, err := b.listPageWithMarkers(context.Background(), "bucket", "data", "", false,
+	_, err := b.listPageWithMarkers(context.Background(), "bucket", "data/", "", false,
 		gofakes3.ListBucketPage{MaxKeys: 10}, []model.S3Marker{marker})
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("listPageWithMarkers() error = %v, want %v", err, wantErr)
@@ -37,13 +37,59 @@ func TestListPageReturnsMarkersWhenDirectoryIsMissing(t *testing.T) {
 		},
 	}
 
-	got, err := b.listPageWithMarkers(context.Background(), "bucket", "data", "", false,
+	got, err := b.listPageWithMarkers(context.Background(), "bucket", "data/", "", false,
 		gofakes3.ListBucketPage{MaxKeys: 10}, []model.S3Marker{marker})
 	if err != nil {
 		t.Fatalf("listPageWithMarkers() error = %v", err)
 	}
 	if len(got.Contents) != 1 || got.Contents[0].Key != marker.Key {
 		t.Fatalf("contents = %#v, want marker %q", got.Contents, marker.Key)
+	}
+}
+
+func TestListPagePreservesLeadingSlashMarkers(t *testing.T) {
+	markers := []model.S3Marker{{Key: "/"}, {Key: "/nested/marker/"}, {Key: "//double/"}}
+	for _, tt := range []struct {
+		name, prefix, after string
+		delimiter           bool
+		wantKeys, wantDirs  []string
+		wantNext            string
+	}{
+		{name: "flat", wantKeys: []string{"/", "//double/", "/nested/marker/", "file"}},
+		{name: "delimiter", delimiter: true, wantKeys: []string{"file"}, wantDirs: []string{"/"}},
+		{name: "slash prefix", prefix: "/", delimiter: true, wantKeys: []string{"/"}, wantDirs: []string{"//", "/nested/"}},
+		{name: "next page", after: "/", wantKeys: []string{"//double/"}, wantNext: "//double/"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			listCalls := 0
+			b := &s3Backend{listDir: func(_ context.Context, dir string) ([]model.Obj, error) {
+				listCalls++
+				if listCalls > 1 || dir != "bucket" || tt.prefix != "" {
+					t.Fatalf("unexpected physical list #%d: %q", listCalls, dir)
+				}
+				return []model.Obj{&model.Object{Name: "file"}}, nil
+			}}
+			page := gofakes3.ListBucketPage{MaxKeys: 10}
+			if tt.after != "" {
+				page = gofakes3.ListBucketPage{HasMarker: true, Marker: tt.after, MaxKeys: 1}
+			}
+			dirPrefix, name := prefixParser(&gofakes3.Prefix{Prefix: tt.prefix})
+			got, err := b.listPageWithMarkers(context.Background(), "bucket", dirPrefix, name, tt.delimiter, page, markers)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var keys, dirs []string
+			for _, obj := range got.Contents {
+				keys = append(keys, obj.Key)
+			}
+			for _, prefix := range got.CommonPrefixes {
+				dirs = append(dirs, prefix.Prefix)
+			}
+			if !slices.Equal(keys, tt.wantKeys) || !slices.Equal(dirs, tt.wantDirs) || got.NextMarker != tt.wantNext || got.IsTruncated != (tt.wantNext != "") {
+				t.Fatalf("listing = %q, prefixes = %q, next = %q, truncated = %v; want %q, %q, %q",
+					keys, dirs, got.NextMarker, got.IsTruncated, tt.wantKeys, tt.wantDirs, tt.wantNext)
+			}
+		})
 	}
 }
 

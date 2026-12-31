@@ -81,7 +81,7 @@ type listCandidate struct {
 	directory bool
 }
 
-func markerCandidates(markers []model.S3Marker, fdPath, name string, includeExact bool) []listCandidate {
+func markerCandidates(markers []model.S3Marker, dirPrefix, name string, includeExact bool) []listCandidate {
 	candidates := make(map[string]listCandidate)
 	add := func(candidate listCandidate) {
 		if existing, ok := candidates[candidate.key]; ok {
@@ -95,49 +95,24 @@ func markerCandidates(markers []model.S3Marker, fdPath, name string, includeExac
 		candidates[candidate.key] = candidate
 	}
 
-	prefix := fdPath
-	if prefix != "" {
-		prefix += "/"
-	}
 	for i := range markers {
 		marker := &markers[i]
-		trimmed := strings.TrimSuffix(marker.Key, "/")
-		if trimmed == "" {
-			if marker.Key == "/" && fdPath == "" && name == "" {
+		rest, ok := strings.CutPrefix(marker.Key, dirPrefix)
+		if !ok || !strings.HasPrefix(rest, name) {
+			continue
+		}
+		if rest == "" {
+			if includeExact {
 				add(listCandidate{key: marker.Key, marker: marker})
 			}
 			continue
 		}
-		parent := ""
-		child := trimmed
-		if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
-			parent = trimmed[:idx]
-			child = trimmed[idx+1:]
-		}
-		if parent == fdPath && strings.HasPrefix(child, name) {
-			add(listCandidate{key: marker.Key, marker: marker})
-		}
-		if includeExact && marker.Key == prefix && name == "" {
-			add(listCandidate{key: marker.Key, marker: marker})
-		}
 
-		if !strings.HasPrefix(trimmed, prefix) {
-			continue
-		}
-		rest := strings.TrimPrefix(trimmed, prefix)
-		if rest == "" {
-			continue
-		}
-		child = rest
-		if idx := strings.IndexByte(child, '/'); idx >= 0 {
-			child = child[:idx]
-		}
-		if !strings.HasPrefix(child, name) {
-			continue
-		}
-		virtualKey := prefix + child + "/"
-		if virtualKey != marker.Key {
-			add(listCandidate{key: virtualKey, directory: true})
+		idx := strings.IndexByte(rest, '/')
+		if idx == len(rest)-1 {
+			add(listCandidate{key: marker.Key, marker: marker})
+		} else if idx >= 0 {
+			add(listCandidate{key: dirPrefix + rest[:idx+1], directory: true})
 		}
 	}
 
@@ -154,18 +129,21 @@ func (b *s3Backend) listPage(
 	addPrefix bool,
 	page gofakes3.ListBucketPage,
 ) (*gofakes3.ObjectList, error) {
+	if fdPath != "" {
+		fdPath += "/"
+	}
 	return b.listPageWithMarkers(ctx, bucket, fdPath, name, addPrefix, page, nil)
 }
 
 func (b *s3Backend) listPageWithMarkers(
 	ctx context.Context,
-	bucket, fdPath, name string,
+	bucket, dirPrefix, name string,
 	addPrefix bool,
 	page gofakes3.ListBucketPage,
 	markers []model.S3Marker,
 ) (*gofakes3.ObjectList, error) {
 	result := newObjectPage(page)
-	_, err := b.walkPage(ctx, bucket, fdPath, name, addPrefix, result, markers, true)
+	_, err := b.walkPage(ctx, bucket, dirPrefix, name, addPrefix, result, markers, true)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +153,7 @@ func (b *s3Backend) listPageWithMarkers(
 // walkPage returns false after finding an entry beyond the requested page.
 func (b *s3Backend) walkPage(
 	ctx context.Context,
-	bucket, fdPath, name string,
+	bucket, dirPrefix, name string,
 	addPrefix bool,
 	page *objectPage,
 	markers []model.S3Marker,
@@ -185,9 +163,14 @@ func (b *s3Backend) walkPage(
 		return false, err
 	}
 
-	fp := path.Join(bucket, fdPath)
-	dirEntries, err := b.listDir(ctx, fp)
-	markerEntries := markerCandidates(markers, fdPath, name, includeExactMarker)
+	var dirEntries []model.Obj
+	var err error
+	fdPath := strings.TrimSuffix(dirPrefix, "/")
+	// Non-canonical S3 prefixes are virtual: cleaning them would list a different directory.
+	if dirPrefix == "" || fdPath != "" && path.Clean("/"+fdPath) == "/"+fdPath {
+		dirEntries, err = b.listDir(ctx, path.Join(bucket, fdPath))
+	}
+	markerEntries := markerCandidates(markers, dirPrefix, name, includeExactMarker)
 	if err != nil && (err != gofakes3.ErrNoSuchKey || len(markerEntries) == 0) {
 		return false, err
 	}
@@ -204,8 +187,7 @@ func (b *s3Backend) walkPage(
 		if !strings.HasPrefix(object, name) {
 			continue
 		}
-		objectPath := path.Join(fdPath, object)
-		key := objectPath
+		key := path.Join(fdPath, object)
 		if entry.IsDir() {
 			key += "/"
 		}
@@ -237,7 +219,7 @@ func (b *s3Backend) walkPage(
 
 	for _, candidate := range candidates {
 		if candidate.marker != nil {
-			if addPrefix && candidate.marker.Key != fdPath+"/" {
+			if addPrefix && candidate.marker.Key != dirPrefix {
 				if !page.addPrefix(candidate.marker.Key) {
 					return false, nil
 				}
@@ -282,7 +264,10 @@ func (b *s3Backend) walkPage(
 		if page.marker != "" && candidate.key <= page.marker && !strings.HasPrefix(page.marker, candidate.key) {
 			continue
 		}
-		keepGoing, err := b.walkPage(ctx, bucket, strings.TrimSuffix(candidate.key, "/"), "", false, page, markers, false)
+		if !strings.HasPrefix(candidate.key, dirPrefix) || len(candidate.key) <= len(dirPrefix) {
+			continue
+		}
+		keepGoing, err := b.walkPage(ctx, bucket, candidate.key, "", false, page, markers, false)
 		if err != nil && err != gofakes3.ErrNoSuchKey {
 			return keepGoing, err
 		}
