@@ -191,8 +191,11 @@ func (d *Alias) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([
 			WithStorageDetails: args.WithStorageDetails && d.DetailsPassThrough,
 		})
 		if err != nil {
-			// 后端列表失败时不能当成空目录返回：
-			// 依赖列出结果判断“多余对象”的调用方（例如 cron sync）会因此误删目标数据。
+			// 占位路径可能只在部分后端存在，缺失属于正常情况，跳过即可。
+			// 其他后端错误仍视为列表失败，不能让依赖完整列表的调用方误删数据。
+			if _, isPlaceholder := dir.(*tempObj); isPlaceholder && errs.IsObjectNotFound(err) {
+				continue
+			}
 			listFailed = true
 			if firstErr == nil {
 				firstErr = fmt.Errorf("%w: failed list alias backend %s", err, dirPath)
