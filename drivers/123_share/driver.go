@@ -47,9 +47,11 @@ func (d *Pan123Share) Init(ctx context.Context) error {
 func (d *Pan123Share) InitReference(storage driver.Driver) error {
 	if refStorage, ok := storage.(*_123.Pan123); ok {
 		d.ref = refStorage
+		d.refOpen = nil
 		return nil
 	} else if refStorage, ok := storage.(*_123_open.Open123); ok {
 		d.refOpen = refStorage
+		d.ref = nil
 		return nil
 	}
 	return fmt.Errorf("ref: storage is not 123Pan or 123Open")
@@ -57,6 +59,7 @@ func (d *Pan123Share) InitReference(storage driver.Driver) error {
 
 func (d *Pan123Share) Drop(ctx context.Context) error {
 	d.ref = nil
+	d.refOpen = nil
 	return nil
 }
 
