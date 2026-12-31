@@ -236,6 +236,23 @@ func TestPlatformMemorySnapshotResolvesMountRoot(t *testing.T) {
 	}
 }
 
+func TestPlatformMemorySnapshotFailsClosedOnMissingSubtreeMountLimit(t *testing.T) {
+	host := &MemorySnapshot{Limit: 16 * gigabyte, Available: 8 * gigabyte, Source: MemorySourceHost}
+	fixture := memoryFixture{
+		procSelfCgroup:                           "0::/tenant/workload\n",
+		procSelfMountInfo:                        "29 23 0:26 /tenant /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n",
+		"/sys/fs/cgroup/workload/memory.max":     "1073741824\n",
+		"/sys/fs/cgroup/workload/memory.current": "268435456\n",
+	}
+	snapshot, err := cgroupAwareMemorySnapshot(host, nil, fixture.readFile)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("error = %v, want os.ErrNotExist", err)
+	}
+	if snapshot != (MemorySnapshot{}) {
+		t.Fatalf("snapshot = %+v, want zero value", snapshot)
+	}
+}
+
 func TestPlatformMemorySnapshotFailsClosedOnCgroupReadError(t *testing.T) {
 	host := &MemorySnapshot{Limit: 16 * gigabyte, Available: 8 * gigabyte, Source: MemorySourceHost}
 	fixture := memoryFixture{

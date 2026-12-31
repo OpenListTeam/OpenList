@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -76,7 +77,7 @@ func readCgroupMemory(readFile memoryFileReader) (cgroupMemory, bool, error) {
 			if !ok {
 				continue
 			}
-			return readCgroupHierarchy(readFile, base, mount.mountPoint, "memory.max", "memory.current", "max", MemorySourceCgroupV2)
+			return readCgroupHierarchy(readFile, base, mount, "memory.max", "memory.current", "max", MemorySourceCgroupV2)
 		}
 		if !membership.memoryFound {
 			return cgroupMemory{}, false, errors.New("cgroup v2 membership found without a matching mount")
@@ -92,7 +93,7 @@ func readCgroupMemory(readFile memoryFileReader) (cgroupMemory, bool, error) {
 			if !ok {
 				continue
 			}
-			return readCgroupHierarchy(readFile, base, mount.mountPoint, "memory.limit_in_bytes", "memory.usage_in_bytes", "", MemorySourceCgroupV1)
+			return readCgroupHierarchy(readFile, base, mount, "memory.limit_in_bytes", "memory.usage_in_bytes", "", MemorySourceCgroupV1)
 		}
 		return cgroupMemory{}, false, errors.New("cgroup v1 memory membership found without a matching mount")
 	}
@@ -103,14 +104,14 @@ func readCgroupMemory(readFile memoryFileReader) (cgroupMemory, bool, error) {
 func readCgroupHierarchy(
 	readFile memoryFileReader,
 	base string,
-	mountPoint string,
+	mount cgroupMount,
 	limitFile string,
 	usedFile string,
 	unlimitedValue string,
 	source string,
 ) (cgroupMemory, bool, error) {
 	base = path.Clean(base)
-	mountPoint = path.Clean(mountPoint)
+	mountPoint := path.Clean(mount.mountPoint)
 	if base != mountPoint && !strings.HasPrefix(base, mountPoint+"/") {
 		return cgroupMemory{}, false, fmt.Errorf("cgroup path %q is outside mount point %q", base, mountPoint)
 	}
@@ -120,6 +121,12 @@ func readCgroupHierarchy(
 	for current := base; ; current = path.Dir(current) {
 		limitData, err := readFile(path.Join(current, limitFile))
 		if err != nil {
+			// The true v2 root has no memory.max. Read first so limits exposed
+			// at a container's mount root still participate in the snapshot.
+			if current == mountPoint && mount.fsType == "cgroup2" &&
+				path.Clean(mount.root) == "/" && errors.Is(err, os.ErrNotExist) {
+				break
+			}
 			return cgroupMemory{}, false, err
 		}
 		if strings.TrimSpace(string(limitData)) != unlimitedValue {
