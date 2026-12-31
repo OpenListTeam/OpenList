@@ -29,14 +29,14 @@ type tokenManager struct {
 	blockRefresh bool
 }
 
-func (d *Open123) getAccessToken(forceRefresh bool) (string, error) {
+func (d *Open123) getAccessToken(rejected string) (string, error) {
 	tm := d.tm
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	if tm.blockRefresh {
 		return "", errors.New("Authentication expired")
 	}
-	if !forceRefresh && d.AccessToken != "" && time.Now().Before(tm.expiredAt.Add(-5*time.Minute)) {
+	if d.AccessToken != rejected && d.AccessToken != "" && time.Now().Before(tm.expiredAt.Add(-5*time.Minute)) {
 		return d.AccessToken, nil
 	}
 	if err := d.flushAccessToken(); err != nil {

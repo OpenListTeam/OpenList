@@ -20,6 +20,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/go-resty/resty/v2"
 	log "github.com/sirupsen/logrus"
 )
@@ -48,9 +49,10 @@ func (d *QuarkOpen) request(ctx context.Context, pathname string, method string,
 		"x-pan-token":     token,
 		"x-pan-client-id": d.Addition.AppID,
 	})
+	accessToken, group := d.tokenSnapshot()
 	req.SetQueryParams(map[string]string{
 		"req_id":       reqID,
-		"access_token": d.Addition.AccessToken,
+		"access_token": accessToken,
 	})
 	if callback != nil {
 		callback(req)
@@ -67,7 +69,7 @@ func (d *QuarkOpen) request(ctx context.Context, pathname string, method string,
 	// 判断 是否需要 刷新 access_token
 	if e.Status == -1 && (e.Errno == 11001 || (e.Errno == 14001 && strings.Contains(e.ErrorInfo, "access_token"))) {
 		// token 过期
-		err = d.refreshToken()
+		err = d.refreshToken(accessToken, group)
 		if err != nil {
 			return nil, err
 		}
@@ -416,7 +418,37 @@ func (d *QuarkOpen) generateReqSign(method string, pathname string, signKey stri
 	return timestamp, xPanToken, reqID
 }
 
-func (d *QuarkOpen) refreshToken() error {
+func (d *QuarkOpen) getAccessToken() string {
+	token, _ := d.tokenSnapshot()
+	return token
+}
+
+func (d *QuarkOpen) tokenSnapshot() (string, *singleflight.Group[struct{}]) {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken, d.refreshGroup
+}
+
+func (d *QuarkOpen) refreshToken(rejected string, group *singleflight.Group[struct{}]) error {
+	if group == nil {
+		return context.Canceled
+	}
+	_, err, _ := group.Do(rejected, func() (struct{}, error) {
+		d.refreshMu.Lock()
+		defer d.refreshMu.Unlock()
+		token, current := d.tokenSnapshot()
+		if current != group {
+			return struct{}{}, context.Canceled
+		}
+		if token != rejected {
+			return struct{}{}, nil
+		}
+		return struct{}{}, d.exchangeToken()
+	})
+	return err
+}
+
+func (d *QuarkOpen) exchangeToken() error {
 	refresh, access, err := d._refreshToken()
 	for i := 0; i < 3; i++ {
 		if err == nil {
@@ -430,7 +462,9 @@ func (d *QuarkOpen) refreshToken() error {
 		return err
 	}
 	log.Infof("[quark_open] token exchange: %s -> %s", d.RefreshToken, refresh)
+	d.tokenMu.Lock()
 	d.RefreshToken, d.AccessToken = refresh, access
+	d.tokenMu.Unlock()
 	op.MustSaveDriverStorage(d)
 	return nil
 }
@@ -466,5 +500,5 @@ func (d *QuarkOpen) _refreshToken() (string, string, error) {
 // 生成认证 Cookie
 func (d *QuarkOpen) generateAuthCookie() string {
 	return fmt.Sprintf("x_pan_client_id=%s; x_pan_access_token=%s",
-		d.Addition.AppID, d.Addition.AccessToken)
+		d.Addition.AppID, d.getAccessToken())
 }

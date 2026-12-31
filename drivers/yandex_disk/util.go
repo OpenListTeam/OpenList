@@ -1,6 +1,7 @@
 package yandex_disk
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -8,12 +9,38 @@ import (
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/go-resty/resty/v2"
 )
 
 // do others that not defined in Driver interface
 
-func (d *YandexDisk) refreshToken() error {
+func (d *YandexDisk) tokenSnapshot() (string, *singleflight.Group[struct{}]) {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken, d.refreshGroup
+}
+
+func (d *YandexDisk) refreshToken(rejected string, group *singleflight.Group[struct{}]) error {
+	if group == nil {
+		return context.Canceled
+	}
+	_, err, _ := group.Do(rejected, func() (struct{}, error) {
+		d.refreshMu.Lock()
+		defer d.refreshMu.Unlock()
+		token, current := d.tokenSnapshot()
+		if current != group {
+			return struct{}{}, context.Canceled
+		}
+		if token != rejected {
+			return struct{}{}, nil
+		}
+		return struct{}{}, d.exchangeToken()
+	})
+	return err
+}
+
+func (d *YandexDisk) exchangeToken() error {
 	// 使用在线API刷新Token，无需ClientID和ClientSecret
 	if d.UseOnlineAPI && len(d.APIAddress) > 0 {
 		u := d.APIAddress
@@ -39,8 +66,9 @@ func (d *YandexDisk) refreshToken() error {
 			}
 			return fmt.Errorf("empty token returned from official API , a wrong refresh token may have been used")
 		}
-		d.AccessToken = resp.AccessToken
-		d.RefreshToken = resp.RefreshToken
+		d.tokenMu.Lock()
+		d.AccessToken, d.RefreshToken = resp.AccessToken, resp.RefreshToken
+		d.tokenMu.Unlock()
 		op.MustSaveDriverStorage(d)
 		return nil
 	}
@@ -64,7 +92,9 @@ func (d *YandexDisk) refreshToken() error {
 	if e.Error != "" {
 		return fmt.Errorf("%s : %s", e.Error, e.ErrorDescription)
 	}
+	d.tokenMu.Lock()
 	d.AccessToken, d.RefreshToken = resp.AccessToken, resp.RefreshToken
+	d.tokenMu.Unlock()
 	op.MustSaveDriverStorage(d)
 	return nil
 }
@@ -72,7 +102,8 @@ func (d *YandexDisk) refreshToken() error {
 func (d *YandexDisk) request(pathname string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
 	u := "https://cloud-api.yandex.net/v1/disk/resources" + pathname
 	req := base.RestyClient.R()
-	req.SetHeader("Authorization", "OAuth "+d.AccessToken)
+	accessToken, group := d.tokenSnapshot()
+	req.SetHeader("Authorization", "OAuth "+accessToken)
 	if callback != nil {
 		callback(req)
 	}
@@ -88,7 +119,7 @@ func (d *YandexDisk) request(pathname string, method string, callback base.ReqCa
 	//log.Debug(res.String())
 	if e.Error != "" {
 		if e.Error == "UnauthorizedError" {
-			err = d.refreshToken()
+			err = d.refreshToken(accessToken, group)
 			if err != nil {
 				return nil, err
 			}

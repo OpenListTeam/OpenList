@@ -9,12 +9,43 @@ import (
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/go-resty/resty/v2"
 	log "github.com/sirupsen/logrus"
 )
 
-func (d *Dropbox) refreshToken() error {
+func (d *Dropbox) getAccessToken() string {
+	token, _ := d.tokenSnapshot()
+	return token
+}
+
+func (d *Dropbox) tokenSnapshot() (string, *singleflight.Group[struct{}]) {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken, d.refreshGroup
+}
+
+func (d *Dropbox) refreshToken(rejected string, group *singleflight.Group[struct{}]) error {
+	if group == nil {
+		return context.Canceled
+	}
+	_, err, _ := group.Do(rejected, func() (struct{}, error) {
+		d.refreshMu.Lock()
+		defer d.refreshMu.Unlock()
+		token, current := d.tokenSnapshot()
+		if current != group {
+			return struct{}{}, context.Canceled
+		}
+		if token != rejected {
+			return struct{}{}, nil
+		}
+		return struct{}{}, d.exchangeToken()
+	})
+	return err
+}
+
+func (d *Dropbox) exchangeToken() error {
 	// 使用在线API刷新Token，无需ClientID和ClientSecret
 	if d.UseOnlineAPI && len(d.APIAddress) > 0 {
 		u := d.APIAddress
@@ -40,8 +71,9 @@ func (d *Dropbox) refreshToken() error {
 			}
 			return fmt.Errorf("empty token returned from official API, a wrong refresh token may have been used")
 		}
-		d.AccessToken = resp.AccessToken
-		d.RefreshToken = resp.RefreshToken
+		d.tokenMu.Lock()
+		d.AccessToken, d.RefreshToken = resp.AccessToken, resp.RefreshToken
+		d.tokenMu.Unlock()
 		op.MustSaveDriverStorage(d)
 		return nil
 	}
@@ -65,14 +97,17 @@ func (d *Dropbox) refreshToken() error {
 		return fmt.Errorf("failed to refresh token: %s", resp.String())
 	}
 	_ = utils.Json.UnmarshalFromString(resp.String(), &tokenResp)
+	d.tokenMu.Lock()
 	d.AccessToken = tokenResp.AccessToken
+	d.tokenMu.Unlock()
 	op.MustSaveDriverStorage(d)
 	return nil
 }
 
 func (d *Dropbox) request(uri, method string, callback base.ReqCallback, retry ...bool) ([]byte, error) {
 	req := base.RestyClient.R()
-	req.SetHeader("Authorization", "Bearer "+d.AccessToken)
+	accessToken, group := d.tokenSnapshot()
+	req.SetHeader("Authorization", "Bearer "+accessToken)
 	if d.RootNamespaceId != "" {
 		apiPathRootJson, err := utils.Json.MarshalToString(map[string]interface{}{
 			".tag": "root",
@@ -102,8 +137,8 @@ func (d *Dropbox) request(uri, method string, callback base.ReqCallback, retry .
 		if !isRetry && (utils.SliceMeet([]string{"expired_access_token", "invalid_access_token", "authorization"}, body,
 			func(item string, v string) bool {
 				return strings.Contains(v, item)
-			}) || d.AccessToken == "") {
-			err = d.refreshToken()
+			}) || accessToken == "") {
+			err = d.refreshToken(accessToken, group)
 			if err != nil {
 				return nil, err
 			}
@@ -173,7 +208,7 @@ func (d *Dropbox) finishUploadSession(ctx context.Context, toPath string, offset
 		return err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("Authorization", "Bearer "+d.AccessToken)
+	req.Header.Set("Authorization", "Bearer "+d.getAccessToken())
 	if d.RootNamespaceId != "" {
 		apiPathRootJson, err := d.buildPathRootHeader()
 		if err != nil {
@@ -224,7 +259,7 @@ func (d *Dropbox) startUploadSession(ctx context.Context) (string, error) {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("Authorization", "Bearer "+d.AccessToken)
+	req.Header.Set("Authorization", "Bearer "+d.getAccessToken())
 	if d.RootNamespaceId != "" {
 		apiPathRootJson, err := d.buildPathRootHeader()
 		if err != nil {

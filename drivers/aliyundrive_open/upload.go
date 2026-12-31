@@ -184,7 +184,7 @@ func (d *AliyundriveOpen) upload(ctx context.Context, dstDir model.Obj, stream m
 		req.SetBody(createData).SetResult(&createResp)
 	})
 	if err != nil {
-		if e.Code != "PreHashMatched" || !rapidUpload {
+		if e == nil || e.Code != "PreHashMatched" || !rapidUpload {
 			return nil, err
 		}
 		log.Debugf("[aliyundrive_open] pre_hash matched, start rapid upload")

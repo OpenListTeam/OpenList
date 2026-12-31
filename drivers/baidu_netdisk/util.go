@@ -15,6 +15,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/avast/retry-go"
 	"github.com/go-resty/resty/v2"
@@ -23,7 +24,37 @@ import (
 
 // do others that not defined in Driver interface
 
-func (d *BaiduNetdisk) refreshToken() error {
+func (d *BaiduNetdisk) getAccessToken() string {
+	token, _ := d.tokenSnapshot()
+	return token
+}
+
+func (d *BaiduNetdisk) tokenSnapshot() (string, *singleflight.Group[struct{}]) {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken, d.refreshGroup
+}
+
+func (d *BaiduNetdisk) refreshToken(rejected string, group *singleflight.Group[struct{}]) error {
+	if group == nil {
+		return context.Canceled
+	}
+	_, err, _ := group.Do(rejected, func() (struct{}, error) {
+		d.refreshMu.Lock()
+		defer d.refreshMu.Unlock()
+		token, current := d.tokenSnapshot()
+		if current != group {
+			return struct{}{}, context.Canceled
+		}
+		if token != rejected {
+			return struct{}{}, nil
+		}
+		return struct{}{}, d.exchangeToken()
+	})
+	return err
+}
+
+func (d *BaiduNetdisk) exchangeToken() error {
 	err := d._refreshToken()
 	if err != nil && errors.Is(err, errs.EmptyToken) {
 		err = d._refreshToken()
@@ -57,8 +88,9 @@ func (d *BaiduNetdisk) _refreshToken() error {
 			}
 			return fmt.Errorf("empty token returned from official API, a wrong refresh token may have been used")
 		}
-		d.AccessToken = resp.AccessToken
-		d.RefreshToken = resp.RefreshToken
+		d.tokenMu.Lock()
+		d.AccessToken, d.RefreshToken = resp.AccessToken, resp.RefreshToken
+		d.tokenMu.Unlock()
 		op.MustSaveDriverStorage(d)
 		return nil
 	}
@@ -89,7 +121,9 @@ func (d *BaiduNetdisk) _refreshToken() error {
 	if resp.RefreshToken == "" {
 		return errs.EmptyToken
 	}
+	d.tokenMu.Lock()
 	d.AccessToken, d.RefreshToken = resp.AccessToken, resp.RefreshToken
+	d.tokenMu.Unlock()
 	op.MustSaveDriverStorage(d)
 	return nil
 }
@@ -98,7 +132,8 @@ func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCall
 	var result []byte
 	err := retry.Do(func() error {
 		req := base.RestyClient.R()
-		req.SetQueryParam("access_token", d.AccessToken)
+		accessToken, group := d.tokenSnapshot()
+		req.SetQueryParam("access_token", accessToken)
 		if callback != nil {
 			callback(req)
 		}
@@ -114,7 +149,7 @@ func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCall
 		if errno != 0 {
 			if utils.SliceContains([]int{111, -6, 20016, 20017}, errno) {
 				log.Info("[baidu_netdisk] refreshing baidu_netdisk token.")
-				err2 := d.refreshToken()
+				err2 := d.refreshToken(accessToken, group)
 				if err2 != nil {
 					return retry.Unrecoverable(err2)
 				}
@@ -206,7 +241,7 @@ func (d *BaiduNetdisk) linkOfficial(file model.Obj, _ model.LinkArgs) (*model.Li
 	if err != nil {
 		return nil, err
 	}
-	u := fmt.Sprintf("%s&access_token=%s", resp.List[0].Dlink, d.AccessToken)
+	u := fmt.Sprintf("%s&access_token=%s", resp.List[0].Dlink, d.getAccessToken())
 	res, err := base.NoRedirectClient.R().SetHeader("User-Agent", "pan.baidu.com").Head(u)
 	if err != nil {
 		return nil, err
