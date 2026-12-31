@@ -231,19 +231,34 @@ func canRenameInPlace(src string) bool {
 
 // undoInPlaceRename rolls back a rename that has no source backup.
 func undoInPlaceRename(ctx context.Context, moved bool, dst, srcName string, dstBackup *fileBackup) error {
-	if moved {
-		if err := fs.Rename(ctx, dst, srcName); err != nil {
-			// dst holds the only copy of the source; restoring the old
-			// destination would delete it.
-			return errors.WithMessagef(err, "failed to rename %s back to %s", dst, srcName)
+	if !moved {
+		if dstBackup != nil {
+			// A rename that returned an error may still have been applied, and then
+			// dst holds the only copy of the source. Nothing here can tell that apart
+			// from a rename that did not happen, so keep the old destination aside.
+			return errors.Errorf("rename outcome unknown; the old destination is kept at %s", dstBackup.backupPath)
 		}
-	} else if dstBackup != nil {
-		// A rename that returned an error may still have been applied, and then
-		// dst holds the only copy of the source. Nothing here can tell that apart
-		// from a rename that did not happen, so keep the old destination aside.
-		return errors.Errorf("rename outcome unknown; the old destination is kept at %s", dstBackup.backupPath)
+		return nil
 	}
-	return dstBackup.restore(ctx)
+	if err := fs.Rename(ctx, dst, srcName); err != nil {
+		// dst holds the only copy of the source; restoring the old
+		// destination would delete it.
+		return errors.WithMessagef(err, "failed to rename %s back to %s", dst, srcName)
+	}
+	if dstBackup == nil {
+		return nil
+	}
+	if !dstBackup.renamed {
+		// Avoid removeIfExists/CopyTo here: a reverse rename can report success
+		// without taking effect, leaving the only copy of the source at dst.
+		return errors.Errorf("cannot safely restore backup copy without overwriting; the old destination is kept at %s", dstBackup.backupPath)
+	}
+	// Rename without pre-deleting dst so a silent no-op reverse rename relies
+	// on NoOverwriteRename instead of deleting the source still at dst.
+	if err := fs.Rename(ctx, dstBackup.backupPath, path.Base(dstBackup.originalPath)); err != nil {
+		return errors.WithMessagef(err, "failed to restore %s from %s", dstBackup.originalPath, dstBackup.backupPath)
+	}
+	return nil
 }
 
 func moveWithRollback(ctx context.Context, src, dst, dstDir, srcDir, srcName, dstName string, dstExisted, renameInPlace bool) (*fileMutation, error) {

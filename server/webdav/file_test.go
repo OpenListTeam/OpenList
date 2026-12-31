@@ -33,6 +33,7 @@ type moveDriver struct {
 	claimDestination atomic.Bool
 	claimed          atomic.Bool
 	loseReplyFor     string
+	silentNoop       atomic.Bool
 }
 
 func (d *moveDriver) Config() driver.Config {
@@ -64,6 +65,10 @@ func (d *moveDriver) Rename(ctx context.Context, obj model.Obj, name string) err
 	}
 	if _, err := os.Lstat(target); err == nil && d.flagged {
 		return errors.New("destination already exists")
+	}
+	// Like a cloud call that reports success without moving the object once.
+	if d.silentNoop.CompareAndSwap(true, false) {
+		return nil
 	}
 	if err := d.Local.Rename(ctx, obj, name); err != nil {
 		return err
@@ -310,4 +315,27 @@ func TestSameDirectoryMoveRollbackKeepsMovedFileWhenReverseRenameFails(t *testin
 	if len(backups) != 1 {
 		t.Fatalf("the replaced destination should stay in its backup, found %v", backups)
 	}
+}
+
+// When the reverse rename reports success without applying, the destination
+// still holds the only copy of the source, so rollback must not delete it
+// before restoring the old destination.
+func TestSameDirectoryMoveRollbackKeepsMovedFileWhenReverseRenameIsSilentNoop(t *testing.T) {
+	f := setupMoveFixture(t, &moveDriver{flagged: true})
+	f.write(t, "original.mp4", "source")
+	f.write(t, "renamed.mp4", "old destination")
+	m, err := moveWithRollback(f.ctx, f.src, f.dst, f.mount, f.mount, "original.mp4", "renamed.mp4", true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.d.silentNoop.Store(true)
+	if err := m.rollback(); err == nil {
+		t.Fatal("rollback should report that restoring the old destination conflicted with the file at destination")
+	}
+	f.assertContent(t, "renamed.mp4", "source")
+	backups, _ := filepath.Glob(filepath.Join(f.root, ".openlist-backup-*"))
+	if len(backups) != 1 {
+		t.Fatalf("the replaced destination should stay in its backup, found %v", backups)
+	}
+	f.assertContent(t, filepath.Base(backups[0]), "old destination")
 }
