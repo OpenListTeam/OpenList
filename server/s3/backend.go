@@ -122,7 +122,7 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
 	}
 	bucketPath := bucket.Path
 
-	if marker, markerErr := getS3MarkerForRequest(ctx, bucketName, objectName); markerErr != nil {
+	if marker, markerErr := getS3Marker(bucketName, objectName); markerErr != nil {
 		return nil, markerErr
 	} else if marker != nil {
 		metadata := s3MarkerMetadata(marker, marker.Key)
@@ -135,7 +135,7 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
 		}, nil
 	}
 
-	if isExactTrailingSlashRequest(ctx, objectName) {
+	if strings.HasSuffix(objectName, "/") {
 		return nil, gofakes3.KeyNotFound(objectName)
 	}
 
@@ -184,7 +184,7 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
 	}
 	bucketPath := bucket.Path
 
-	if marker, markerErr := getS3MarkerForRequest(ctx, bucketName, objectName); markerErr != nil {
+	if marker, markerErr := getS3Marker(bucketName, objectName); markerErr != nil {
 		return nil, markerErr
 	} else if marker != nil {
 		if rangeRequest != nil {
@@ -200,7 +200,7 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
 		}, nil
 	}
 
-	if isExactTrailingSlashRequest(ctx, objectName) {
+	if strings.HasSuffix(objectName, "/") {
 		return nil, gofakes3.KeyNotFound(objectName)
 	}
 
@@ -432,12 +432,12 @@ func (b *s3Backend) deleteObject(ctx context.Context, bucketName, objectName str
 	if err != nil {
 		return err
 	}
-	if marker, markerErr := getS3MarkerForRequest(ctx, bucketName, objectName); markerErr != nil {
+	if marker, markerErr := getS3Marker(bucketName, objectName); markerErr != nil {
 		return markerErr
 	} else if marker != nil {
 		return deleteS3Marker(marker.Bucket, marker.Key)
 	}
-	if isExactTrailingSlashRequest(ctx, objectName) {
+	if strings.HasSuffix(objectName, "/") {
 		return nil
 	}
 	bucketPath := bucket.Path

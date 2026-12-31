@@ -293,6 +293,36 @@ func TestS3MarkerHTTPExactKeyIsolation(t *testing.T) {
 	}
 }
 
+func TestS3MarkerHTTPMultipleSlashes(t *testing.T) {
+	setupMultipartBackend(t)
+	server := newMarkerHTTPServer(t)
+	bucketURL := server.URL + "/mp/"
+	check := func(method, key string, want int) {
+		t.Helper()
+		response := doMarkerRequest(t, server.Client(), method, bucketURL+key, "")
+		defer response.Body.Close()
+		if response.StatusCode != want {
+			t.Fatalf("%s %q status = %d, want %d", method, key, response.StatusCode, want)
+		}
+		if method == http.MethodGet && want == http.StatusOK {
+			body, err := io.ReadAll(response.Body)
+			if err != nil || len(body) != 0 {
+				t.Fatalf("GET %q body = %q, err = %v", key, body, err)
+			}
+		}
+	}
+	for _, key := range []string{"a/", "a//", "/", "/a/"} {
+		check(http.MethodPut, key, http.StatusOK)
+		check(http.MethodHead, key, http.StatusOK)
+	}
+	check(http.MethodDelete, "a//", http.StatusNoContent)
+	check(http.MethodDelete, "a//", http.StatusNoContent)
+	check(http.MethodGet, "a//", http.StatusNotFound)
+	for _, key := range []string{"a/", "/", "/a/"} {
+		check(http.MethodGet, key, http.StatusOK)
+	}
+}
+
 func TestS3MarkerHTTPResponseMetadata(t *testing.T) {
 	setupMultipartBackend(t)
 	server := newMarkerHTTPServer(t)
@@ -549,8 +579,8 @@ func TestS3MarkerHTTPMultipartKeepsTrailingSlash(t *testing.T) {
 	_, localRoot := setupMultipartBackend(t)
 	server := newMarkerHTTPServer(t)
 	client := http.DefaultClient
-	name := "multipart-http-" + sanitizeTestName(t.Name())
-	url := server.URL + "/mp/" + name + "/"
+	const key = "multipart-http-marker//"
+	url := server.URL + "/mp/" + key
 
 	create := doMarkerRequest(t, client, http.MethodPost, url+"?uploads", "")
 	var initiated gofakes3.InitiateMultipartUpload
@@ -560,34 +590,51 @@ func TestS3MarkerHTTPMultipartKeepsTrailingSlash(t *testing.T) {
 		t.Fatalf("initiate status = %d, err = %v", create.StatusCode, decodeErr)
 	}
 
-	part := doMarkerRequest(t, client, http.MethodPut, url+"?partNumber=1&uploadId="+string(initiated.UploadID), "")
+	if initiated.Key != key {
+		t.Errorf("initiate Key = %q, want %q", initiated.Key, key)
+	}
+	uploadQuery := "?uploadId=" + string(initiated.UploadID)
+	wrong := doMarkerRequest(t, client, http.MethodPut, strings.TrimSuffix(url, "/")+uploadQuery+"&partNumber=1", "")
+	wrong.Body.Close()
+	if wrong.StatusCode != http.StatusNotFound {
+		t.Errorf("upload part with a different key: status = %d, want %d", wrong.StatusCode, http.StatusNotFound)
+	}
+	responseURL := server.URL + "/mp/" + initiated.Key
+	part := doMarkerRequest(t, client, http.MethodPut, responseURL+uploadQuery+"&partNumber=1", "")
 	part.Body.Close()
 	if part.StatusCode != http.StatusOK {
 		t.Fatalf("upload part status = %d, want %d", part.StatusCode, http.StatusOK)
 	}
 
-	complete := doMarkerRequest(t, client, http.MethodPost, url+"?uploadId="+string(initiated.UploadID),
+	listParts := doMarkerRequest(t, client, http.MethodGet, responseURL+uploadQuery, "")
+	var listed gofakes3.ListMultipartUploadPartsResult
+	decodeErr = xml.NewDecoder(listParts.Body).Decode(&listed)
+	listParts.Body.Close()
+	if listParts.StatusCode != http.StatusOK || decodeErr != nil || listed.Key != key {
+		t.Fatalf("list parts status = %d, Key = %q, err = %v", listParts.StatusCode, listed.Key, decodeErr)
+	}
+	complete := doMarkerRequest(t, client, http.MethodPost, responseURL+uploadQuery,
 		"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"+part.Header.Get("ETag")+"</ETag></Part></CompleteMultipartUpload>")
 	var completed gofakes3.CompleteMultipartUploadResult
 	decodeErr = xml.NewDecoder(complete.Body).Decode(&completed)
 	complete.Body.Close()
-	if complete.StatusCode != http.StatusOK || decodeErr != nil || completed.ETag == "" || completed.ETag == emptyObjectETag {
+	if complete.StatusCode != http.StatusOK || decodeErr != nil || completed.Key != key || completed.ETag == "" || completed.ETag == emptyObjectETag {
 		t.Fatalf("complete status = %d, result = %#v, err = %v", complete.StatusCode, completed, decodeErr)
 	}
 
-	marker, err := getS3Marker("mp", name+"/")
+	marker, err := getS3Marker("mp", key)
 	if err != nil || marker == nil {
 		t.Fatalf("marker after multipart = %#v, err = %v", marker, err)
 	}
-	if _, err := os.Stat(filepath.Join(localRoot, name)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(localRoot, strings.TrimRight(key, "/"))); !os.IsNotExist(err) {
 		t.Fatalf("multipart marker created a storage entry, stat err = %v", err)
 	}
-	assertMarkerHTTPETag(t, server, name+"/", completed.ETag)
+	assertMarkerHTTPETag(t, server, key, completed.ETag)
 
 	put := doMarkerRequest(t, client, http.MethodPut, url, "")
 	put.Body.Close()
 	if put.StatusCode != http.StatusOK || put.Header.Get("ETag") != emptyObjectETag {
 		t.Fatalf("overwrite marker: status = %d, ETag = %q", put.StatusCode, put.Header.Get("ETag"))
 	}
-	assertMarkerHTTPETag(t, server, name+"/", emptyObjectETag)
+	assertMarkerHTTPETag(t, server, key, emptyObjectETag)
 }
