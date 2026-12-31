@@ -99,7 +99,7 @@ func (d *BaiduNetdisk) Link(ctx context.Context, file model.Obj, args model.Link
 
 func (d *BaiduNetdisk) MakeDir(ctx context.Context, parentDir model.Obj, dirName string) (model.Obj, error) {
 	var newDir File
-	_, err := d.create(stdpath.Join(parentDir.GetPath(), dirName), 0, 1, "", "", &newDir, 0, 0)
+	_, err := d.create(ctx, stdpath.Join(parentDir.GetPath(), dirName), 0, 1, "", "", &newDir, 0, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +183,7 @@ func (d *BaiduNetdisk) PutRapid(ctx context.Context, dstDir model.Obj, stream mo
 	blockList, _ := utils.Json.MarshalToString([]string{contentMd5})
 
 	var newFile File
-	_, err := d.create(path, streamSize, 0, "", blockList, &newFile, mtime, ctime)
+	_, err := d.create(ctx, path, streamSize, 0, "", blockList, &newFile, mtime, ctime)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +389,7 @@ uploadLoop:
 
 	// step.3 创建文件
 	var newFile File
-	_, err = d.create(path, streamSize, 0, precreateResp.Uploadid, blockListStr, &newFile, mtime, ctime)
+	_, err = d.create(ctx, path, streamSize, 0, precreateResp.Uploadid, blockListStr, &newFile, mtime, ctime)
 	if err != nil {
 		return nil, err
 	}
@@ -422,7 +422,7 @@ func (d *BaiduNetdisk) precreate(ctx context.Context, path string, streamSize in
 	joinTime(form, ctime, mtime)
 
 	var precreateResp PrecreateResp
-	_, err := d.postForm("/xpan/file", params, form, &precreateResp)
+	_, err := d.postFormCtx(ctx, "/xpan/file", params, form, &precreateResp)
 	if err != nil {
 		return nil, err
 	}

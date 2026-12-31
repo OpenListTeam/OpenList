@@ -335,7 +335,7 @@ func (d *BaiduNetdisk) manage(ctx context.Context, opera string, filelist any) (
 	}, nil)
 }
 
-func (d *BaiduNetdisk) create(path string, size int64, isdir int, uploadid, block_list string, resp any, mtime, ctime int64) ([]byte, error) {
+func (d *BaiduNetdisk) create(ctx context.Context, path string, size int64, isdir int, uploadid, block_list string, resp any, mtime, ctime int64) ([]byte, error) {
 	params := map[string]string{
 		"method": "create",
 	}
@@ -355,7 +355,7 @@ func (d *BaiduNetdisk) create(path string, size int64, isdir int, uploadid, bloc
 	if block_list != "" {
 		form["block_list"] = block_list
 	}
-	return d.postForm("/xpan/file", params, form, resp)
+	return d.postFormCtx(ctx, "/xpan/file", params, form, resp)
 }
 
 func joinTime(form map[string]string, ctime, mtime int64) {
