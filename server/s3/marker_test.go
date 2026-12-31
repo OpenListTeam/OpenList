@@ -17,7 +17,32 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/gofakes3"
+	"gorm.io/driver/mysql"
+	"gorm.io/gorm"
 )
+
+func TestS3MarkerDeleteMySQLQuotesKey(t *testing.T) {
+	d, err := gorm.Open(mysql.New(mysql.Config{
+		DSN: "user:pass@tcp(127.0.0.1:1)/db", SkipInitializeWithVersion: true,
+	}), &gorm.Config{DryRun: true, DisableAutomaticPing: true, SkipDefaultTransaction: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := d.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	query := deleteS3MarkerQuery(d, "bucket", "dir/")
+	if query.Error != nil {
+		t.Fatal(query.Error)
+	}
+	const want = "DELETE FROM `s3_markers` WHERE `s3_markers`.`bucket` = ? AND `s3_markers`.`key` = ? AND `s3_markers`.`key_hash` = ?"
+	if got := query.Statement.SQL.String(); got != want {
+		t.Fatalf("MySQL marker delete = %q, want %q", got, want)
+	}
+}
 
 func TestS3MarkerLifecycle(t *testing.T) {
 	ctx := context.Background()

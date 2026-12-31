@@ -19,6 +19,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/setting"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/gofakes3"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -105,8 +106,12 @@ func deleteS3Marker(bucket, key string) error {
 	if db.GetDb() == nil {
 		return nil
 	}
-	return db.GetDb().Where("bucket = ? AND key_hash = ? AND key = ?", bucket, s3KeyHash(bucket, key), key).
-		Delete(&model.S3Marker{}).Error
+	return deleteS3MarkerQuery(db.GetDb(), bucket, key).Error
+}
+
+func deleteS3MarkerQuery(d *gorm.DB, bucket, key string) *gorm.DB {
+	return d.Where(map[string]any{"bucket": bucket, "key_hash": s3KeyHash(bucket, key), "key": key}).
+		Delete(&model.S3Marker{})
 }
 
 func decodeS3MarkerMetadata(marker *model.S3Marker) map[string]string {

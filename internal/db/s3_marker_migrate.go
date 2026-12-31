@@ -7,6 +7,10 @@ import (
 	"gorm.io/gorm"
 )
 
+func s3MarkerMigrationQuery(d *gorm.DB) *gorm.DB {
+	return d.Model(&model.S3Marker{}).Select("id", "bucket", "key", "key_hash").Order("id")
+}
+
 // migrateS3Markers upgrades the early key-only hashes before adding the unique
 // bucket-aware hash index.
 func migrateS3Markers() error {
@@ -21,7 +25,7 @@ func migrateS3Markers() error {
 	}
 
 	var rows []model.S3Marker
-	if err := db.Model(&model.S3Marker{}).Select("id, bucket, key, key_hash").Order("id").Find(&rows).Error; err != nil {
+	if err := s3MarkerMigrationQuery(db).Find(&rows).Error; err != nil {
 		return err
 	}
 	identities := make(map[string]uint, len(rows))

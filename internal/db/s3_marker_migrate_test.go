@@ -6,7 +6,36 @@ import (
 	"testing"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"gorm.io/driver/mysql"
+	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
+
+func TestS3MarkerMigrationMySQLQuotesKey(t *testing.T) {
+	d, err := gorm.Open(mysql.New(mysql.Config{
+		DSN: "user:pass@tcp(127.0.0.1:1)/db", SkipInitializeWithVersion: true,
+	}), &gorm.Config{
+		DryRun: true, DisableAutomaticPing: true, NamingStrategy: schema.NamingStrategy{TablePrefix: "ol_"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := d.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	var rows []model.S3Marker
+	query := s3MarkerMigrationQuery(d).Find(&rows)
+	if query.Error != nil {
+		t.Fatal(query.Error)
+	}
+	const want = "SELECT `id`,`bucket`,`key`,`key_hash` FROM `ol_s3_markers` ORDER BY id"
+	if got := query.Statement.SQL.String(); got != want {
+		t.Fatalf("MySQL migration query = %q, want %q", got, want)
+	}
+}
 
 func TestMigrateS3MarkersBackfillsHashesAndRebuildsIdentity(t *testing.T) {
 	d := openTestDB(t, "ol_")
