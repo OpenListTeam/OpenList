@@ -36,6 +36,10 @@ func (a *AferoAdapter) Mkdir(name string, _ os.FileMode) error {
 }
 
 func (a *AferoAdapter) MkdirAll(path string, perm os.FileMode) error {
+	// Like os.MkdirAll, an existing directory is not an error (SITE MKDIR).
+	if info, err := a.Stat(path); err == nil && info.IsDir() {
+		return nil
+	}
 	return a.Mkdir(path, perm)
 }
 
@@ -50,11 +54,11 @@ func (a *AferoAdapter) OpenFile(_ string, _ int, _ os.FileMode) (afero.File, err
 }
 
 func (a *AferoAdapter) Remove(name string) error {
-	return Remove(a.ctx, name)
+	return Remove(a.ctx, name, false)
 }
 
 func (a *AferoAdapter) RemoveAll(path string) error {
-	return a.Remove(path)
+	return Remove(a.ctx, path, true)
 }
 
 func (a *AferoAdapter) Rename(oldName, newName string) error {
