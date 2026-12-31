@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/OpenListTeam/OpenList/v4/drivers/url_tree"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -292,6 +293,81 @@ func TestS3MarkerHTTPExactKeyIsolation(t *testing.T) {
 	}
 }
 
+func TestS3MarkerHTTPResponseMetadata(t *testing.T) {
+	setupMultipartBackend(t)
+	server := newMarkerHTTPServer(t)
+	bucketURL := server.URL + "/mp/"
+	const key = "response-metadata/"
+	put := doMarkerRequest(t, server.Client(), http.MethodPut, bucketURL+key, "")
+	put.Body.Close()
+	if put.StatusCode != http.StatusOK || put.Header.Get("ETag") != emptyObjectETag {
+		t.Fatalf("PUT status = %d, ETag = %q", put.StatusCode, put.Header.Get("ETag"))
+	}
+
+	// A legacy row has no stored ETag and may have a non-UTC timestamp.
+	modified := time.Date(2026, time.January, 2, 1, 2, 3, 0, time.FixedZone("UTC+8", 8*60*60))
+	const legacyKey = "legacy-metadata/"
+	if err := saveS3Marker(&model.S3Marker{Bucket: "mp", Key: legacyKey,
+		KeyHash: s3KeyHash("mp", legacyKey), Modified: modified}); err != nil {
+		t.Fatal(err)
+	}
+	for _, markerKey := range []string{key, legacyKey} {
+		t.Run(markerKey, func(t *testing.T) {
+			item := assertMarkerHTTPETag(t, server, markerKey, emptyObjectETag)
+			if markerKey == legacyKey && !item.LastModified.Time.Equal(modified) {
+				t.Errorf("LIST LastModified = %v, want %v", item.LastModified.Time, modified)
+			}
+			for _, method := range []string{http.MethodHead, http.MethodGet} {
+				response := doMarkerRequest(t, server.Client(), method, bucketURL+markerKey, "")
+				response.Body.Close()
+				lastModified, err := http.ParseTime(response.Header.Get("Last-Modified"))
+				if response.StatusCode != http.StatusOK || err != nil || !lastModified.Equal(item.LastModified.Time.Truncate(time.Second)) {
+					t.Errorf("%s status = %d, Last-Modified = %v (err = %v), LIST LastModified = %v",
+						method, response.StatusCode, lastModified, err, item.LastModified.Time)
+				}
+			}
+		})
+	}
+}
+
+func assertMarkerHTTPETag(t *testing.T, server *httptest.Server, key, etag string) gofakes3.Content {
+	t.Helper()
+	bucketURL := server.URL + "/mp/"
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		for header, want := range map[string]int{"If-Match": http.StatusOK, "If-None-Match": http.StatusNotModified} {
+			req, err := http.NewRequest(method, bucketURL+key, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set(header, etag)
+			response, err := server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response.Body.Close()
+			if response.StatusCode != want || response.Header.Get("ETag") != etag {
+				t.Errorf("%s %s: status = %d, ETag = %q; want %d, %s", method, header, response.StatusCode, response.Header.Get("ETag"), want, etag)
+			}
+		}
+	}
+	response := doMarkerRequest(t, server.Client(), http.MethodGet, bucketURL, "")
+	defer response.Body.Close()
+	var list struct{ Contents []gofakes3.Content }
+	if err := xml.NewDecoder(response.Body).Decode(&list); response.StatusCode != http.StatusOK || err != nil {
+		t.Fatalf("LIST status = %d, err = %v", response.StatusCode, err)
+	}
+	for _, item := range list.Contents {
+		if item.Key == key {
+			if item.ETag != etag {
+				t.Errorf("LIST %q ETag = %q, want %s", key, item.ETag, etag)
+			}
+			return item
+		}
+	}
+	t.Fatalf("LIST missing key %q", key)
+	return gofakes3.Content{}
+}
+
 func TestS3RootSlashMarkerListing(t *testing.T) {
 	ctx := context.Background()
 	b, _ := setupMultipartBackend(t)
@@ -492,9 +568,11 @@ func TestS3MarkerHTTPMultipartKeepsTrailingSlash(t *testing.T) {
 
 	complete := doMarkerRequest(t, client, http.MethodPost, url+"?uploadId="+string(initiated.UploadID),
 		"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"+part.Header.Get("ETag")+"</ETag></Part></CompleteMultipartUpload>")
+	var completed gofakes3.CompleteMultipartUploadResult
+	decodeErr = xml.NewDecoder(complete.Body).Decode(&completed)
 	complete.Body.Close()
-	if complete.StatusCode != http.StatusOK {
-		t.Fatalf("complete status = %d, want %d", complete.StatusCode, http.StatusOK)
+	if complete.StatusCode != http.StatusOK || decodeErr != nil || completed.ETag == "" || completed.ETag == emptyObjectETag {
+		t.Fatalf("complete status = %d, result = %#v, err = %v", complete.StatusCode, completed, decodeErr)
 	}
 
 	marker, err := getS3Marker("mp", name+"/")
@@ -504,9 +582,12 @@ func TestS3MarkerHTTPMultipartKeepsTrailingSlash(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(localRoot, name)); !os.IsNotExist(err) {
 		t.Fatalf("multipart marker created a storage entry, stat err = %v", err)
 	}
-	head := doMarkerRequest(t, client, http.MethodHead, url, "")
-	head.Body.Close()
-	if head.StatusCode != http.StatusOK {
-		t.Fatalf("HEAD marker status = %d, want %d", head.StatusCode, http.StatusOK)
+	assertMarkerHTTPETag(t, server, name+"/", completed.ETag)
+
+	put := doMarkerRequest(t, client, http.MethodPut, url, "")
+	put.Body.Close()
+	if put.StatusCode != http.StatusOK || put.Header.Get("ETag") != emptyObjectETag {
+		t.Fatalf("overwrite marker: status = %d, ETag = %q", put.StatusCode, put.Header.Get("ETag"))
 	}
+	assertMarkerHTTPETag(t, server, name+"/", emptyObjectETag)
 }

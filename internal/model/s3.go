@@ -13,6 +13,7 @@ type S3Marker struct {
 	Key      string `gorm:"type:text;not null"`
 	KeyHash  string `gorm:"size:64;not null;uniqueIndex:idx_s3_marker_key_hash"`
 	Metadata string `gorm:"type:text"`
+	ETag     string `gorm:"column:etag;size:64"`
 	Modified time.Time
 }
 

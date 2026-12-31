@@ -128,6 +128,7 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
 		metadata := s3MarkerMetadata(marker, marker.Key)
 		return &gofakes3.Object{
 			Name:     marker.Key,
+			ETag:     s3MarkerETag(marker),
 			Metadata: metadata,
 			Size:     0,
 			Contents: noOpReadCloser{},
@@ -192,6 +193,7 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
 		metadata := s3MarkerMetadata(marker, marker.Key)
 		return &gofakes3.Object{
 			Name:     marker.Key,
+			ETag:     s3MarkerETag(marker),
 			Metadata: metadata,
 			Size:     0,
 			Contents: io.NopCloser(strings.NewReader("")),
@@ -289,7 +291,7 @@ func (b *s3Backend) PutObject(
 	meta map[string]string,
 	input io.Reader, size int64,
 ) (result gofakes3.PutObjectResult, err error) {
-	return result, b.putStream(ctx, bucketName, objectName, meta, input, size)
+	return result, b.putStream(ctx, bucketName, objectName, meta, input, size, emptyObjectETag)
 }
 
 // putStream stores the given object into the underlying storage. It is shared
@@ -298,7 +300,7 @@ func (b *s3Backend) PutObject(
 func (b *s3Backend) putStream(
 	ctx context.Context, bucketName, objectName string,
 	meta map[string]string,
-	input io.Reader, size int64,
+	input io.Reader, size int64, etag string,
 ) error {
 	bucket, err := getBucketByName(bucketName)
 	if err != nil {
@@ -329,6 +331,7 @@ func (b *s3Backend) putStream(
 			Key:      objectName,
 			KeyHash:  s3KeyHash(bucketName, objectName),
 			Metadata: string(encodedMeta),
+			ETag:     etag,
 			Modified: time.Now(),
 		})
 	}

@@ -228,7 +228,7 @@ func (b *s3Backend) walkPage(
 			item := &gofakes3.Content{
 				Key:          candidate.marker.Key,
 				LastModified: gofakes3.NewContentTime(candidate.marker.Modified),
-				ETag:         getFileHash(nil),
+				ETag:         s3MarkerETag(candidate.marker),
 				Size:         0,
 				StorageClass: gofakes3.StorageStandard,
 			}

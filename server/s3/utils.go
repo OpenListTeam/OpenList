@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"net/http"
 	"path"
 	"sort"
 	"strings"
@@ -98,7 +99,7 @@ func saveS3Marker(marker *model.S3Marker) error {
 	}
 	return db.GetDb().Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "key_hash"}},
-		DoUpdates: clause.AssignmentColumns([]string{"key", "metadata", "modified"}),
+		DoUpdates: clause.AssignmentColumns([]string{"key", "metadata", "etag", "modified"}),
 	}).Create(marker).Error
 }
 
@@ -125,6 +126,13 @@ func decodeS3MarkerMetadata(marker *model.S3Marker) map[string]string {
 	return metadata
 }
 
+func s3MarkerETag(marker *model.S3Marker) string {
+	if marker.ETag == "" {
+		return emptyObjectETag
+	}
+	return marker.ETag
+}
+
 func s3MarkerMetadata(marker *model.S3Marker, objectName string) map[string]string {
 	metadata := map[string]string{
 		"Content-Disposition": utils.GenerateContentDisposition(path.Base(strings.TrimSuffix(objectName, "/"))),
@@ -134,7 +142,7 @@ func s3MarkerMetadata(marker *model.S3Marker, objectName string) map[string]stri
 		metadata[key] = value
 	}
 	if marker != nil {
-		metadata["Last-Modified"] = marker.Modified.Format(timeFormat)
+		metadata["Last-Modified"] = marker.Modified.UTC().Format(http.TimeFormat)
 	}
 	return metadata
 }

@@ -87,6 +87,9 @@ func TestMigrateS3MarkersBackfillsHashesAndRebuildsIdentity(t *testing.T) {
 		if row.KeyHash != model.HashS3MarkerKey(row.Bucket, row.Key) {
 			t.Errorf("migrated hash for %s/%s = %q, want bucket-aware hash", row.Bucket, row.Key, row.KeyHash)
 		}
+		if row.ETag != "" {
+			t.Errorf("migrated ETag for %s/%s = %q, want empty", row.Bucket, row.Key, row.ETag)
+		}
 	}
 	if rows[0].Metadata != "latest" {
 		t.Fatalf("duplicate marker metadata = %q, want latest", rows[0].Metadata)
