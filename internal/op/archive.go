@@ -516,8 +516,13 @@ func ArchiveDecompress(ctx context.Context, storage driver.Driver, srcPath, dstD
 		if err == nil {
 			if len(newObjs) > 0 {
 				if !storage.Config().NoCache {
-					if cache, exist := Cache.dirCache.Get(Key(storage, dstDirPath)); exist {
-						for _, newObj := range newObjs {
+					dstKey := Key(storage, dstDirPath)
+					cache, exist := Cache.dirCache.Get(dstKey)
+					for _, newObj := range newObjs {
+						// record extracted objects and revoke delete markers left
+						// by an earlier Remove of the same name
+						addPending(dstKey, newObj)
+						if exist {
 							cache.UpdateObject(newObj.GetName(), newObj)
 						}
 					}

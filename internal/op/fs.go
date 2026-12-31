@@ -391,18 +391,22 @@ func MakeDir(ctx context.Context, storage driver.Driver, path string) error {
 		if storage.Config().NoCache {
 			return nil, nil
 		}
-		if dirCache, exist := Cache.dirCache.Get(Key(storage, parentPath)); exist {
-			if newObj == nil {
-				t := time.Now()
-				newObj = &model.Object{
-					Name:     dirName,
-					IsFolder: true,
-					Modified: t,
-					Ctime:    t,
-					Mask:     model.Temp,
-				}
+		if newObj == nil {
+			t := time.Now()
+			newObj = &model.Object{
+				Name:     dirName,
+				IsFolder: true,
+				Modified: t,
+				Ctime:    t,
+				Mask:     model.Temp,
 			}
-			dirCache.UpdateObject("", wrapObjName(storage, newObj))
+		}
+		newObj = wrapObjName(storage, newObj)
+		// record the new dir even if the parent is not cached, and revoke a
+		// delete marker left by an earlier Remove of the same name
+		addPending(Key(storage, parentPath), newObj)
+		if dirCache, exist := Cache.dirCache.Get(Key(storage, parentPath)); exist {
+			dirCache.UpdateObject("", newObj)
 		}
 		return nil, nil
 	})
@@ -597,12 +601,15 @@ func Copy(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 		Cache.linkCache.DeleteKey(stdpath.Join(dstKey, srcRawObj.GetName()))
 	}
 	if !storage.Config().NoCache {
+		if newObj == nil {
+			newObj = &model.ObjWrapMask{Obj: srcRawObj, Mask: model.Temp}
+		} else {
+			newObj = wrapObjName(storage, newObj)
+		}
+		// record the copied object even if the destination is not cached, and
+		// revoke a delete marker left by an earlier Remove of the same name
+		addPending(dstKey, newObj)
 		if cache, exist := Cache.dirCache.Get(dstKey); exist {
-			if newObj == nil {
-				newObj = &model.ObjWrapMask{Obj: srcRawObj, Mask: model.Temp}
-			} else {
-				newObj = wrapObjName(storage, newObj)
-			}
 			cache.UpdateObject(srcRawObj.GetName(), newObj)
 		}
 	}
