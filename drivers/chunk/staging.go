@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
@@ -106,13 +105,16 @@ func (d *Chunk) putInPlace(ctx context.Context, remoteStorage driver.Driver, par
 	if err != nil {
 		return err
 	}
-	began := time.Now().Truncate(time.Second) // some remotes tell no time closer than that
 	if written, err := d.putParts(ctx, remoteStorage, dir, file, up); err != nil {
 		rctx := context.WithoutCancel(ctx)
 		if previous != nil && written == 0 {
 			// the first part failed: that may still have cut its file short, or
 			// stored it and lost the answer. Remove nothing without knowing
-			if now, lerr := op.ListFresh(rctx, remoteStorage, dir); lerr != nil || d.untouched(previous, now, began) {
+			now, lerr := op.ListFresh(rctx, remoteStorage, dir)
+			if lerr != nil { // once more: the same fault may have hit both
+				now, lerr = op.ListFresh(rctx, remoteStorage, dir)
+			}
+			if lerr != nil || d.untouched(previous, now) {
 				return err
 			}
 		}
@@ -123,16 +125,23 @@ func (d *Chunk) putInPlace(ctx context.Context, remoteStorage driver.Driver, par
 }
 
 // untouched reports whether the first part a chunk folder holds now is the one
-// it held before an upload into it began. With an ID it may show another time,
-// as some remotes just tell it roughly (Lanzou), but not one since then: others
-// keep the ID of a file that is written again.
-func (d *Chunk) untouched(before, now []model.Obj, began time.Time) bool {
+// it held before an upload into it failed. Written again it may keep its ID, but
+// not its time, which then is later than before: later than its own, not than
+// our clock's, which the remote's may be behind. An earlier one is fine, as some
+// remotes tell a time such as "2 minutes ago" (Lanzou). Without an ID only an
+// exact time will do: one told by the second may stay the same.
+func (d *Chunk) untouched(before, now []model.Obj) bool {
 	first := func(objs []model.Obj) []model.Obj {
 		return slices.DeleteFunc(slices.Clone(objs), func(o model.Obj) bool { return o.GetName() != d.getPartName(0) })
 	}
 	return slices.EqualFunc(first(before), first(now), func(p, o model.Obj) bool {
-		return o.GetSize() == p.GetSize() && o.GetID() == p.GetID() &&
-			(o.ModTime().Equal(p.ModTime()) || o.GetID() != "" && o.ModTime().Before(began))
+		if o.GetSize() != p.GetSize() || o.GetID() != p.GetID() {
+			return false
+		}
+		if o.GetID() == "" {
+			return o.ModTime().Equal(p.ModTime()) && o.ModTime().Nanosecond() != 0
+		}
+		return !o.ModTime().After(p.ModTime())
 	})
 }
 

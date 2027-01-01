@@ -3,6 +3,7 @@ package chunk
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -70,7 +71,8 @@ func (d *localCached) Config() driver.Config {
 // only once it has all of it.
 type localNoRename struct {
 	driver.Driver
-	l *local.Local
+	l    *local.Local
+	lost error // told after storing a part, when set
 }
 
 func newLocalNoRename() *localNoRename {
@@ -96,7 +98,10 @@ func (d *localNoRename) Put(ctx context.Context, dstDir model.Obj, file model.Fi
 	if _, err := file.CacheFullAndWriter(nil, nil); err != nil {
 		return err
 	}
-	return d.l.Put(ctx, dstDir, file, up)
+	if err := d.l.Put(ctx, dstDir, file, up); err != nil {
+		return err
+	}
+	return d.lost
 }
 
 // putHashed uploads data as name with its md5, which the chunk storage keeps
@@ -141,5 +146,35 @@ func TestChunkInPlaceOverwriteLeavesNothingOfThePreviousVersion(t *testing.T) {
 				t.Fatalf("hash markers = %v (%v), want only %s", markers, err, want)
 			}
 		})
+	}
+}
+
+// The remote stored the new first part, but its answer got lost. With a time
+// told by the second the part looks like the old one, and the old parts after it
+// would make the file a mix of both versions.
+func TestChunkInPlaceLostAnswerLeavesNoMix(t *testing.T) {
+	d, _ := newChunkStorageOver(t, noRenameDriver, "")
+	ctx := context.Background()
+	remote, err := op.GetStorageByMountPath(d.(*Chunk).RemotePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modified := time.Now().Truncate(time.Second)
+	upload := func(b byte) error {
+		return op.Put(ctx, d, "/", &stream.FileStream{
+			Obj:    &model.Object{Name: "f.bin", Size: 2500, Modified: modified},
+			Reader: bytes.NewReader(content(2500, b)),
+		}, nil)
+	}
+	if err := upload('o'); err != nil {
+		t.Fatal(err)
+	}
+	lost := errors.New("connection reset")
+	remote.(*localNoRename).lost = lost
+	if err := upload('n'); !errors.Is(err, lost) {
+		t.Fatalf("upload = %v, want %v", err, lost)
+	}
+	if obj, err := op.Get(ctx, d, "/f.bin"); !errs.IsObjectNotFound(err) {
+		t.Fatalf("a mix of both versions is left: %v, %v", obj, err)
 	}
 }
