@@ -1,7 +1,10 @@
 package smb
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -23,7 +26,7 @@ type SMB struct {
 	publishMode  atomic.Int32 // see publishModeFor
 	probeMu      sync.Mutex
 	staging      driver.StagingInUse
-	inPlace      driver.KeyedMutex // uploads of a file written in place take turns
+	turns        driver.KeyedMutex // see turn
 	model.Storage
 	Addition
 	fs *smb2.Share
@@ -185,7 +188,9 @@ func (d *SMB) Remove(ctx context.Context, obj model.Obj) error {
 		err = d.fs.Remove(fullPath)
 	}
 	if err != nil {
-		d.cleanLastConnTime()
+		if !refused(err) {
+			d.cleanLastConnTime()
+		}
 		return err
 	}
 	d.updateLastConnTime()
@@ -197,9 +202,19 @@ func (d *SMB) Put(ctx context.Context, dstDir model.Obj, stream model.FileStream
 		return err
 	}
 	dir := dstDir.GetPath()
+	err := d.put(ctx, d.publishModeFor(dir), dir, stream, up)
+	if errors.Is(err, errInPlace) {
+		err = d.put(ctx, publishInPlace, dir, stream, up)
+	}
+	return err
+}
+
+// put uploads stream into dir and publishes it the way mode says. It returns
+// errInPlace, having read nothing of stream, when the file has to be written in
+// place all the same.
+func (d *SMB) put(ctx context.Context, mode int32, dir string, stream model.FileStreamer, up driver.UpdateProgress) error {
 	fullPath := filepath.Join(dir, stream.GetName())
-	mode := d.publishModeFor(dir)
-	target, flag := fullPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC
+	target, flag := fullPath, os.O_RDWR|os.O_CREATE
 	switch mode {
 	case publishStaged:
 		name := driver.StagingName(d.GetStorage())
@@ -210,18 +225,25 @@ func (d *SMB) Put(ctx context.Context, dstDir model.Obj, stream model.FileStream
 	case publishInPlace:
 		// in turn with other uploads of the file, so that what a failed one
 		// removes is all its own
-		unlock, err := d.inPlace.Lock(ctx, fullPath)
+		done, err := d.turn(ctx, fullPath)
 		if err != nil {
 			return err
 		}
-		defer unlock()
+		defer done()
 	case publishNewOnly:
 		flag = os.O_RDWR | os.O_CREATE | os.O_EXCL
 	}
 	out, err := d.fs.OpenFile(target, flag, 0o666)
 	if err != nil {
-		d.cleanLastConnTime()
-		if mode == publishNewOnly {
+		if !refused(err) {
+			d.cleanLastConnTime()
+		}
+		switch mode {
+		case publishStaged:
+			if errors.Is(err, os.ErrPermission) {
+				return errInPlace // no new files in dir, but this one may be there to be written
+			}
+		case publishNewOnly:
 			if _, serr := d.fs.Stat(fullPath); serr == nil {
 				return errCannotReplace
 			}
@@ -229,16 +251,42 @@ func (d *SMB) Put(ctx context.Context, dstDir model.Obj, stream model.FileStream
 		return err
 	}
 	d.updateLastConnTime()
+	ours := mode != publishInPlace
+	if !ours {
+		fi, serr := out.Stat()
+		ours = serr == nil && fi.Size() == 0 // new, or as good as new
+	}
 	defer func() {
 		_ = out.Close()
 		// remove what this upload wrote: its staging file, never a destination
 		// another upload may own by now, or the file it created, or cut short
 		// to write in place in its turn, which must not pass for the file
-		if err != nil {
+		if err != nil && ours {
 			_ = d.fs.Remove(target)
 		}
 	}()
-	err = utils.CopyWithCtx(ctx, out, driver.NewLimitedUploadStream(ctx, stream), stream.GetSize(), up)
+	if mode == publishStaged {
+		if err = d.checkReplaceable(ctx, fullPath, stream.GetExist() != nil, out); err != nil {
+			return err
+		}
+	}
+	body := bufio.NewReader(driver.NewLimitedUploadStream(ctx, stream))
+	if !ours {
+		// cut the previous version only once there is something to replace it
+		// with, and through the handle: some servers cut a file they then refuse
+		// to open
+		if _, err = body.Peek(1); err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = out.Truncate(0); err != nil {
+			return err
+		}
+		ours = true
+	}
+	err = utils.CopyWithCtx(ctx, out, body, stream.GetSize(), up)
 	if err != nil {
 		return err
 	}
@@ -257,10 +305,13 @@ func (d *SMB) Put(ctx context.Context, dstDir model.Obj, stream model.FileStream
 	if target == fullPath {
 		return nil
 	}
-	// an upload canceled while its last bytes went in must not replace a later one
-	if err = ctx.Err(); err != nil {
+	// an upload canceled while its last bytes went in gets no turn: it must not
+	// replace a later one
+	done, err := d.turn(ctx, fullPath)
+	if err != nil {
 		return err
 	}
+	defer done()
 	err = d.fs.Rename(target, fullPath)
 	return err
 }

@@ -3,11 +3,13 @@ package smb
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
+	"github.com/cloudsoda/go-smb2"
 )
 
 // Live checks against a writable SMB share, e.g. a Samba container:
@@ -313,5 +316,77 @@ func TestIntegrationInPlaceFailedUploadLeavesNoFile(t *testing.T) {
 	}
 	if names := dirEntries(t, d, dir); len(names) != 0 {
 		t.Fatalf("directory holds %v after the failed upload, want nothing", names)
+	}
+}
+
+type rawDescriptor []byte
+
+func (r rawDescriptor) Size() int       { return len(r) }
+func (r rawDescriptor) Encode(p []byte) { copy(p, r) }
+
+// A file put in place of another has the owner and permissions of a new one.
+// One that has others keeps them, written in place, and one this account may
+// not write is refused: renaming over it would not ask.
+func TestIntegrationOverwriteKeepsPermissions(t *testing.T) {
+	const access = smb2.OwnerSecurityInformation | smb2.GroupSecurityInformation | smb2.DACLSecurityInformation
+	d, dir := integrationDriver(t)
+	for _, tc := range []struct {
+		name     string
+		restrict func(p string) error
+		refused  bool
+	}{
+		{"open to its owner only", func(p string) error {
+			raw, err := d.fs.SecurityInfoRaw(p, smb2.DACLSecurityInformation)
+			if err != nil {
+				return err
+			}
+			acl := raw[binary.LittleEndian.Uint32(raw[16:]):]
+			binary.LittleEndian.PutUint16(acl[4:], 1) // the first entry is the owner's
+			return d.fs.SetSecurityInfoRaw(p, smb2.DACLSecurityInformation, rawDescriptor(raw))
+		}, false},
+		{"marked read-only", func(p string) error { return d.fs.Chmod(p, 0o444) }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := path.Join(dir, "f.bin")
+			upload := func(content string) error {
+				return d.Put(context.Background(), &model.Object{Path: dir}, fileStream("f.bin", strings.NewReader(content), int64(len(content))), func(float64) {})
+			}
+			if err := upload("previous version"); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			asNew, err := d.fs.SecurityInfoRaw(p, access)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.restrict(p); err != nil {
+				t.Fatalf("restrict: %v", err)
+			}
+			before, err := d.fs.SecurityInfoRaw(p, access)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.refused && bytes.Equal(before, asNew) {
+				t.Skip("a new file here is open to one account only as it is")
+			}
+			want := "new version"
+			if tc.refused {
+				want = "previous version"
+			}
+			if err := upload("new version"); (err != nil) != tc.refused {
+				t.Errorf("overwrite = %v, want refused: %v", err, tc.refused)
+			}
+			if got, err := readFile(t, d, p); err != nil || string(got) != want {
+				t.Errorf("the file holds %q (%v), want %q", got, err, want)
+			}
+			if after, err := d.fs.SecurityInfoRaw(p, access); err != nil || !bytes.Equal(after, before) {
+				t.Errorf("the owner or permissions changed (%v)", err)
+			}
+			if names := dirEntries(t, d, dir); len(names) != 1 {
+				t.Errorf("directory holds %v, want only f.bin", names)
+			}
+			if err := d.fs.Remove(p); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

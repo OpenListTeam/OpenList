@@ -1,13 +1,18 @@
 package smb
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
+	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+	"github.com/cloudsoda/go-smb2"
 )
 
 // An upload is written to a staging file next to its destination and renamed
@@ -84,4 +89,56 @@ func (d *SMB) probePublish(dir string) (int32, error) {
 	}
 	_ = f.Close()
 	return publishInPlace, renameErr
+}
+
+// turnTimeout bounds the wait for a turn, as in op.Put: nobody reads the
+// waiting upload meanwhile, and the one before it may be abandoned.
+var turnTimeout = 10 * time.Second
+
+// turn waits until no other upload writes fullPath in place, looks at it or
+// renames over it, and keeps the others waiting until done is called: servers
+// refuse to rename over a file while it is open.
+func (d *SMB) turn(ctx context.Context, fullPath string) (done func(), err error) {
+	waiting, cancel := context.WithTimeout(ctx, turnTimeout)
+	defer cancel()
+	done, err = d.turns.Lock(waiting, fullPath)
+	if err != nil && ctx.Err() == nil {
+		return nil, fmt.Errorf("another upload is still replacing %s, retry later", filepath.Base(fullPath))
+	}
+	return done, err
+}
+
+// errInPlace tells Put to write a file in place although the server can replace
+// files.
+var errInPlace = errors.New("the file has to be written in place")
+
+// checkReplaceable returns nil if staged, a new staging file, may be renamed
+// over fullPath: no such file is there, or one with the owner and permissions
+// staged got. Any other would lose its own and is to be written in place. One
+// this account may not write is refused, as the rename would not ask. listed
+// tells whether the folder held the file when the upload began: servers have
+// more than one way to answer that there is none.
+func (d *SMB) checkReplaceable(ctx context.Context, fullPath string, listed bool, staged *smb2.File) error {
+	done, err := d.turn(ctx, fullPath)
+	if err != nil {
+		return err
+	}
+	defer done()
+	old, err := d.fs.OpenFile(fullPath, os.O_RDWR, 0o666)
+	if errors.Is(err, os.ErrNotExist) || err != nil && !listed && !errors.Is(err, os.ErrPermission) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer old.Close()
+	const access = smb2.OwnerSecurityInformation | smb2.GroupSecurityInformation | smb2.DACLSecurityInformation
+	given, err := staged.SecurityInfoRaw(access)
+	if err != nil {
+		return nil // the server does not tell, so there is nothing to go by
+	}
+	if has, err := old.SecurityInfoRaw(access); err != nil || !bytes.Equal(has, given) {
+		return errInPlace
+	}
+	return nil
 }
