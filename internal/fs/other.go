@@ -2,7 +2,6 @@ package fs
 
 import (
 	"context"
-	stdpath "path"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
@@ -70,7 +69,7 @@ func (t *TaskData) GetSrcPath() string {
 	if t.SrcStorageMp == "" {
 		return ""
 	}
-	return stdpath.Join(t.SrcStorageMp, t.SrcActualPath)
+	return utils.GetFullPath(t.SrcStorageMp, t.SrcActualPath)
 }
 
 // GetDstPath returns the virtual destination path for task filtering.
@@ -78,5 +77,5 @@ func (t *TaskData) GetDstPath() string {
 	if t.DstStorageMp == "" {
 		return ""
 	}
-	return stdpath.Join(t.DstStorageMp, t.DstActualPath)
+	return utils.GetFullPath(t.DstStorageMp, t.DstActualPath)
 }

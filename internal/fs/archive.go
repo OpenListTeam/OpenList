@@ -156,7 +156,7 @@ func (t *ArchiveContentUploadTask) GetDstPath() string {
 	if t.DstStorageMp == "" {
 		return ""
 	}
-	path := stdpath.Join(t.DstStorageMp, t.DstActualPath)
+	path := utils.GetFullPath(t.DstStorageMp, t.DstActualPath)
 	if t.InPlace {
 		return path
 	}
