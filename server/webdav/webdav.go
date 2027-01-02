@@ -371,6 +371,23 @@ func (h *Handler) handleGetHeadPost(w http.ResponseWriter, r *http.Request) (sta
 	return 0, nil
 }
 
+func (h *Handler) checkPreconditions(w http.ResponseWriter, r *http.Request, reqPath string, fi model.Obj, exists bool) (done bool, status int, err error) {
+	var modTime time.Time
+	if exists {
+		etag, err := findETag(r.Context(), h.LockSystem, reqPath, fi)
+		if err != nil {
+			return true, http.StatusInternalServerError, err
+		}
+		w.Header().Set("Etag", etag)
+		modTime = fi.ModTime()
+	}
+	if done, _ := net.CheckPreconditions(w, r, modTime, exists); done {
+		return true, 0, nil
+	}
+	w.Header().Del("Etag")
+	return false, 0, nil
+}
+
 func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status int, err error) {
 	reqPath, status, err := h.stripPrefix(r.URL.Path)
 	if err != nil {
@@ -402,7 +419,8 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status i
 		}
 		return http.StatusMethodNotAllowed, err
 	}
-	if _, err := fs.Get(ctx, reqPath, &fs.GetArgs{}); err != nil {
+	fi, err := fs.Get(ctx, reqPath, &fs.GetArgs{})
+	if err != nil {
 		if errs.IsNotFoundError(err) {
 			return http.StatusNotFound, err
 		}
@@ -414,6 +432,9 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status i
 	}
 	if !common.CanWrite(user, parentMeta, parentPath) {
 		return http.StatusForbidden, errs.PermissionDenied
+	}
+	if done, status, err := h.checkPreconditions(w, r, reqPath, fi, true); done {
+		return status, err
 	}
 	removeErr, transactionErr := removeResourceWithDeadProps(ctx, reqPath, func() error {
 		return fs.Remove(ctx, reqPath)
@@ -442,8 +463,6 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 	if reqPath == "" {
 		return http.StatusMethodNotAllowed, nil
 	}
-	// TODO(rost): Support the If-Match, If-None-Match headers? See bradfitz'
-	// comments in http.checkEtag.
 	ctx := r.Context()
 	user := ctx.Value(conf.UserKey).(*model.User)
 	reqPath, err = user.JoinPath(reqPath)
@@ -504,22 +523,12 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 		}
 		return http.StatusInternalServerError, err
 	}
-	var modTime time.Time
-	if exists {
-		if fi.IsDir() {
-			return http.StatusMethodNotAllowed, nil
-		}
-		etag, err := findETag(ctx, h.LockSystem, reqPath, fi)
-		if err != nil {
-			return http.StatusInternalServerError, err
-		}
-		w.Header().Set("Etag", etag)
-		modTime = fi.ModTime()
+	if exists && fi.IsDir() {
+		return http.StatusMethodNotAllowed, nil
 	}
-	if done, _ := net.CheckPreconditions(w, r, modTime, exists); done {
-		return 0, nil
+	if done, status, err := h.checkPreconditions(w, r, reqPath, fi, exists); done {
+		return status, err
 	}
-	w.Header().Del("Etag")
 	fsStream := &stream.FileStream{
 		Obj:      &obj,
 		Reader:   r.Body,
