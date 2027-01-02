@@ -15,11 +15,7 @@ func link(ctx context.Context, path string, args model.LinkArgs) (*model.Link, m
 	if err != nil {
 		return nil, nil, errors.WithMessage(err, "failed get storage")
 	}
-	getLink := op.Link
-	if !args.Redirect {
-		getLink = op.StreamLink
-	}
-	l, obj, err := getLink(ctx, storage, actualPath, args)
+	l, obj, err := op.Link(ctx, storage, actualPath, args)
 	if err != nil {
 		return nil, nil, errors.WithMessage(err, "failed link")
 	}

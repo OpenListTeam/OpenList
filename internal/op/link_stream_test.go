@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -79,7 +80,7 @@ func TestRefreshingRangeReaderRefreshesOnExpiry(t *testing.T) {
 	}))
 	defer srvB.Close()
 
-	short := 100 * time.Millisecond
+	short := 500 * time.Millisecond
 	initial := &model.Link{URL: srvA.URL + "/file", Expiration: &short}
 	fetched := 0
 	loader := func(context.Context) (*model.Link, error) {
@@ -95,7 +96,7 @@ func TestRefreshingRangeReaderRefreshesOnExpiry(t *testing.T) {
 	_, _ = io.ReadAll(rc)
 	_ = rc.Close()
 
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(650 * time.Millisecond)
 	rc, err = rr.RangeRead(context.Background(), http_range.Range{Length: -1})
 	if err != nil {
 		t.Fatalf("second RangeRead failed: %v", err)
@@ -451,5 +452,336 @@ func TestStreamLinkRefreshesAfterBodyReadError(t *testing.T) {
 	_ = rc.Close()
 	if string(data) != "hello" || d.calls != 2 {
 		t.Fatalf("unexpected data=%q calls=%d", data, d.calls)
+	}
+}
+
+func TestStreamLinkRejectsEmptyLink(t *testing.T) {
+	d := &emptyLinkDriver{storage: model.Storage{MountPath: "/empty-link-test"}}
+	if _, _, err := StreamLink(context.Background(), d, "/file", model.LinkArgs{}); err == nil {
+		t.Fatalf("expected error for empty link")
+	}
+}
+
+type emptyLinkDriver struct {
+	driver.Driver
+	storage model.Storage
+}
+
+func (d *emptyLinkDriver) Config() driver.Config      { return driver.Config{} }
+func (d *emptyLinkDriver) GetStorage() *model.Storage { return &d.storage }
+func (d *emptyLinkDriver) Get(context.Context, string) (model.Obj, error) {
+	return &model.Object{Name: "file", Size: 5}, nil
+}
+func (d *emptyLinkDriver) Link(context.Context, model.Obj, model.LinkArgs) (*model.Link, error) {
+	return &model.Link{}, nil
+}
+
+func TestRefreshingRangeReaderNonPositiveExpirationDoesNotRefresh(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "file", time.Time{}, bytes.NewReader([]byte("hello")))
+	}))
+	defer srv.Close()
+
+	zero := time.Duration(0)
+	negative := -time.Minute
+	for _, tc := range []struct {
+		name string
+		exp  *time.Duration
+	}{
+		{name: "nil", exp: nil},
+		{name: "zero", exp: &zero},
+		{name: "negative", exp: &negative},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initial := &model.Link{URL: srv.URL + "/file", Expiration: tc.exp}
+			loaderCalls := 0
+			rr := newRefreshingRangeReader(initial, initial.RangeReader, 5, func(context.Context) (*model.Link, error) {
+				loaderCalls++
+				return initial, nil
+			})
+			defer rr.Close()
+			for i := 0; i < 3; i++ {
+				rc, err := rr.RangeRead(context.Background(), http_range.Range{Length: -1})
+				if err != nil {
+					t.Fatalf("RangeRead %d failed: %v", i, err)
+				}
+				data, _ := io.ReadAll(rc)
+				_ = rc.Close()
+				if string(data) != "hello" {
+					t.Fatalf("unexpected data %q", data)
+				}
+			}
+			if loaderCalls != 0 {
+				t.Fatalf("non-positive expiration should not trigger proactive refresh, got %d calls", loaderCalls)
+			}
+			if len(rr.refreshed) != 0 {
+				t.Fatalf("unexpected refreshed links: %d", len(rr.refreshed))
+			}
+		})
+	}
+}
+
+func TestRefreshingRangeReaderDoesNotAccumulateWhenFreshExpirationNonPositive(t *testing.T) {
+	stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "expired", http.StatusForbidden)
+	}))
+	defer stale.Close()
+	fresh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "file", time.Time{}, bytes.NewReader([]byte("hello")))
+	}))
+	defer fresh.Close()
+
+	hour := time.Hour
+	zero := time.Duration(0)
+	initial := &model.Link{URL: stale.URL + "/file", Expiration: &hour}
+	loaderCalls := 0
+	rr := newRefreshingRangeReader(initial, initial.RangeReader, 5, func(context.Context) (*model.Link, error) {
+		loaderCalls++
+		return &model.Link{URL: fresh.URL + "/file", Expiration: &zero}, nil
+	})
+	defer rr.Close()
+	for i := 0; i < 5; i++ {
+		rc, err := rr.RangeRead(context.Background(), http_range.Range{Length: -1})
+		if err != nil {
+			t.Fatalf("RangeRead %d failed: %v", i, err)
+		}
+		data, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		if string(data) != "hello" {
+			t.Fatalf("unexpected data %q", data)
+		}
+	}
+	if loaderCalls != 1 {
+		t.Fatalf("expected exactly one refresh, got %d", loaderCalls)
+	}
+	if len(rr.refreshed) != 1 {
+		t.Fatalf("expected one refreshed link, got %d", len(rr.refreshed))
+	}
+}
+
+func TestRefreshingRangeReaderConcurrentForbiddenRefreshesOnce(t *testing.T) {
+	var staleHits atomic.Int32
+	stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		staleHits.Add(1)
+		http.Error(w, "expired", http.StatusForbidden)
+	}))
+	defer stale.Close()
+	fresh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "file", time.Time{}, bytes.NewReader([]byte("hello")))
+	}))
+	defer fresh.Close()
+
+	d := &concurrentRefreshDriver{
+		storage: model.Storage{MountPath: "/concurrent-refresh-test"},
+		urls:    []string{stale.URL + "/file", fresh.URL + "/file"},
+	}
+	link, _, err := StreamLink(context.Background(), d, "/file", model.LinkArgs{})
+	if err != nil {
+		t.Fatalf("StreamLink failed: %v", err)
+	}
+	defer link.Close()
+	const workers = 16
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			rc, err := link.RangeReader.RangeRead(context.Background(), http_range.Range{Length: -1})
+			if err != nil {
+				errs <- err
+				return
+			}
+			data, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil {
+				errs <- err
+				return
+			}
+			if string(data) != "hello" {
+				errs <- errors.New("unexpected body: " + string(data))
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("worker failed: %v", err)
+	}
+	if d.calls != 2 {
+		t.Fatalf("expected initial link + one refresh, got %d driver.Link calls", d.calls)
+	}
+	if staleHits.Load() == 0 {
+		t.Fatalf("expected stale URL to be hit")
+	}
+}
+
+type concurrentRefreshDriver struct {
+	driver.Driver
+	storage model.Storage
+	urls    []string
+	calls   int
+	mutex   sync.Mutex
+}
+
+func (d *concurrentRefreshDriver) Config() driver.Config      { return driver.Config{} }
+func (d *concurrentRefreshDriver) GetStorage() *model.Storage { return &d.storage }
+func (d *concurrentRefreshDriver) Get(context.Context, string) (model.Obj, error) {
+	return &model.Object{Name: "file", Size: 5}, nil
+}
+func (d *concurrentRefreshDriver) Link(context.Context, model.Obj, model.LinkArgs) (*model.Link, error) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	u := d.urls[len(d.urls)-1]
+	if d.calls < len(d.urls) {
+		u = d.urls[d.calls]
+	}
+	d.calls++
+	exp := time.Hour
+	return &model.Link{URL: u, Expiration: &exp}, nil
+}
+
+func TestRefreshingRangeReaderLoaderFailureFallsBackToOldReader(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "file", time.Time{}, bytes.NewReader([]byte("hello")))
+	}))
+	defer srv.Close()
+
+	short := 300 * time.Millisecond
+	initial := &model.Link{URL: srv.URL + "/file", Expiration: &short}
+	loaderCalls := 0
+	rr := newRefreshingRangeReader(initial, initial.RangeReader, 5, func(context.Context) (*model.Link, error) {
+		loaderCalls++
+		return nil, errors.New("refresh failed")
+	})
+	defer rr.Close()
+	rc, err := rr.RangeRead(context.Background(), http_range.Range{Length: -1})
+	if err != nil {
+		t.Fatalf("initial RangeRead failed: %v", err)
+	}
+	_, _ = io.ReadAll(rc)
+	_ = rc.Close()
+	time.Sleep(350 * time.Millisecond)
+	rc, err = rr.RangeRead(context.Background(), http_range.Range{Length: -1})
+	if err != nil {
+		t.Fatalf("expected fallback to old reader, got %v", err)
+	}
+	data, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(data) != "hello" {
+		t.Fatalf("unexpected data %q", data)
+	}
+	if loaderCalls != 1 {
+		t.Fatalf("expected one loader attempt, got %d", loaderCalls)
+	}
+}
+
+func TestRefreshingRangeReaderLoaderFailureAfterForbiddenReturnsError(t *testing.T) {
+	stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "expired", http.StatusForbidden)
+	}))
+	defer stale.Close()
+
+	hour := time.Hour
+	initial := &model.Link{URL: stale.URL + "/file", Expiration: &hour}
+	loaderCalls := 0
+	rr := newRefreshingRangeReader(initial, initial.RangeReader, 5, func(context.Context) (*model.Link, error) {
+		loaderCalls++
+		return nil, errors.New("refresh failed")
+	})
+	defer rr.Close()
+	if _, err := rr.RangeRead(context.Background(), http_range.Range{Length: -1}); err == nil {
+		t.Fatalf("expected RangeRead to fail when refresh fails")
+	}
+	if loaderCalls < 1 || loaderCalls > 2 {
+		t.Fatalf("expected 1-2 loader attempts, got %d", loaderCalls)
+	}
+}
+
+func TestRefreshingRangeReaderCloseIdempotentAndConcurrent(t *testing.T) {
+	stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "expired", http.StatusForbidden)
+	}))
+	defer stale.Close()
+	fresh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "file", time.Time{}, bytes.NewReader([]byte("hello")))
+	}))
+	defer fresh.Close()
+
+	hour := time.Hour
+	initial := &model.Link{URL: stale.URL + "/file", Expiration: &hour}
+	rr := newRefreshingRangeReader(initial, initial.RangeReader, 5, func(context.Context) (*model.Link, error) {
+		return &model.Link{URL: fresh.URL + "/file", Expiration: &hour}, nil
+	})
+	rc, err := rr.RangeRead(context.Background(), http_range.Range{Length: -1})
+	if err != nil {
+		t.Fatalf("RangeRead failed: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = io.ReadAll(rc)
+		_ = rc.Close()
+	}()
+	if err := rr.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	wg.Wait()
+	if err := rr.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+	if _, err := rr.RangeRead(context.Background(), http_range.Range{Length: -1}); err == nil {
+		t.Fatalf("expected RangeRead after Close to fail")
+	}
+}
+
+func TestRefreshingRangeReaderCloseConcurrentWithLoader(t *testing.T) {
+	stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "expired", http.StatusForbidden)
+	}))
+	defer stale.Close()
+	fresh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "file", time.Time{}, bytes.NewReader([]byte("hello")))
+	}))
+	defer fresh.Close()
+
+	hour := time.Hour
+	initial := &model.Link{URL: stale.URL + "/file", Expiration: &hour}
+	loaderStarted := make(chan struct{})
+	releaseLoader := make(chan struct{})
+	rr := newRefreshingRangeReader(initial, initial.RangeReader, 5, func(context.Context) (*model.Link, error) {
+		close(loaderStarted)
+		<-releaseLoader
+		return &model.Link{URL: fresh.URL + "/file", Expiration: &hour}, nil
+	})
+
+	var rc io.ReadCloser
+	var readErr error
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		rc, readErr = rr.RangeRead(context.Background(), http_range.Range{Length: -1})
+	}()
+	<-loaderStarted
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- rr.Close()
+	}()
+	close(releaseLoader)
+	<-readDone
+	if readErr != nil {
+		t.Fatalf("RangeRead failed: %v", readErr)
+	}
+	data, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(data) != "hello" {
+		t.Fatalf("unexpected data %q", data)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close failed: %v", err)
 	}
 }

@@ -32,11 +32,7 @@ func link(ctx context.Context, sid, path string, args *LinkArgs) (*model.Sharing
 	if err != nil {
 		return nil, nil, nil, errors.WithMessage(err, "failed get sharing link")
 	}
-	getLink := op.Link
-	if !args.LinkArgs.Redirect {
-		getLink = op.StreamLink
-	}
-	l, obj, err := getLink(ctx, storage, actualPath, args.LinkArgs)
+	l, obj, err := op.Link(ctx, storage, actualPath, args.LinkArgs)
 	if err != nil {
 		return nil, nil, nil, errors.WithMessage(err, "failed get sharing link")
 	}

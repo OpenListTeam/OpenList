@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,11 +37,23 @@ func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 	if cause := context.Cause(r.ctx); cause != nil {
 		return 0, cause
 	}
+	var finished atomic.Bool
+	var timedOut atomic.Bool
 	timer := time.AfterFunc(r.timeout, func() {
-		r.cancel(ErrResponseBodyIdleTimeout)
+		if finished.CompareAndSwap(false, true) {
+			timedOut.Store(true)
+			r.cancel(ErrResponseBodyIdleTimeout)
+		}
 	})
 	n, err := r.rc.Read(p)
+	finished.CompareAndSwap(false, true)
 	timer.Stop()
+	if errors.Is(err, io.EOF) {
+		return n, err
+	}
+	if timedOut.Load() {
+		return n, ErrResponseBodyIdleTimeout
+	}
 	if err != nil && context.Cause(r.ctx) == ErrResponseBodyIdleTimeout {
 		return n, ErrResponseBodyIdleTimeout
 	}

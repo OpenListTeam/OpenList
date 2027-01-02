@@ -19,7 +19,7 @@ import (
 )
 
 // StreamLink returns a link suitable for long-running streaming (copy/sync,
-// archive reading, proxy download, ...). Unlike Link, it does not hand back a
+// archive reading, torrent hashing, ...). Unlike Link, it does not hand back a
 // fixed URL forever: the returned Link wraps its RangeReader in a generic
 // refresher that obtains a new driver link when the current one is about to
 // expire (based on Link.Expiration) or when the upstream rejects it with
@@ -35,6 +35,10 @@ func StreamLink(ctx context.Context, storage driver.Driver, path string, args mo
 	if link == nil {
 		return nil, nil, errors.New("storage returned an empty link")
 	}
+	if link.URL == "" && link.RangeReader == nil {
+		_ = link.Close()
+		return nil, nil, errors.New("storage returned an empty link with neither URL nor RangeReader")
+	}
 	// File-backed range readers already support direct ReadAt/Seek and do not
 	// expire. Keep them untouched so NewSeekableStream can expose a model.File.
 	if _, ok := link.RangeReader.(*model.FileRangeReader); ok {
@@ -43,6 +47,7 @@ func StreamLink(ctx context.Context, storage driver.Driver, path string, args mo
 
 	out := link.Clone()
 	out.Expiration = link.Expiration
+	normalizeStreamLinkURL(ctx, out)
 	origRangeReader := out.RangeReader
 
 	loader := func(ctx context.Context) (*model.Link, error) {
@@ -52,6 +57,10 @@ func StreamLink(ctx context.Context, storage driver.Driver, path string, args mo
 			return nil, fmt.Errorf("failed refresh link: %w", err)
 		}
 		if fresh == nil {
+			return nil, errors.New("storage returned an empty link while refreshing")
+		}
+		if fresh.URL == "" && fresh.RangeReader == nil {
+			_ = fresh.Close()
 			return nil, errors.New("storage returned an empty link while refreshing")
 		}
 		fol, err := admitLink(fresh, file)
@@ -99,6 +108,7 @@ type refreshingRangeReader struct {
 	refreshAt time.Time
 	hasExpiry bool
 	closed    bool
+	active    int
 	refreshed []*model.Link
 }
 
@@ -114,6 +124,15 @@ func newRefreshingRangeReader(initial *model.Link, initialRangeReader model.Rang
 }
 
 func (r *refreshingRangeReader) RangeRead(ctx context.Context, req http_range.Range) (io.ReadCloser, error) {
+	if !r.beginRead() {
+		return nil, errors.New("stream link is closed")
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			r.endRead()
+		}
+	}()
 	for attempt := 0; attempt < 2; attempt++ {
 		rr, gen, err := r.acquire(ctx)
 		if err != nil {
@@ -121,12 +140,20 @@ func (r *refreshingRangeReader) RangeRead(ctx context.Context, req http_range.Ra
 		}
 		rc, err := rr.RangeRead(ctx, req)
 		if err == nil {
+			handedOff = true
 			return &refreshOnErrorReadCloser{
 				ReadCloser: rc,
-				onError: func() {
+				onError: func(err error) {
+					if ctx.Err() != nil || errors.Is(err, netpkg.ErrResponseBodyIdleTimeout) {
+						return
+					}
 					r.invalidate(gen)
 				},
+				release: r.endRead,
 			}, nil
+		}
+		if rc != nil {
+			_ = rc.Close()
 		}
 		if isRefreshableLinkError(err) {
 			r.invalidate(gen)
@@ -137,6 +164,31 @@ func (r *refreshingRangeReader) RangeRead(ctx context.Context, req http_range.Ra
 		return nil, err
 	}
 	return nil, errors.New("failed to refresh expired download link")
+}
+
+func (r *refreshingRangeReader) beginRead() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	r.active++
+	return true
+}
+
+func (r *refreshingRangeReader) endRead() {
+	r.mu.Lock()
+	if r.active > 0 {
+		r.active--
+	}
+	var links []*model.Link
+	if r.closed && r.active == 0 {
+		links = r.refreshed
+		r.refreshed = nil
+		r.rr = nil
+	}
+	r.mu.Unlock()
+	closeLinks(links)
 }
 
 func (r *refreshingRangeReader) acquire(ctx context.Context) (model.RangeReaderIF, uint64, error) {
@@ -200,11 +252,17 @@ func (r *refreshingRangeReader) Close() error {
 		return nil
 	}
 	r.closed = true
-	links := r.refreshed
-	r.refreshed = nil
-	r.rr = nil
+	var links []*model.Link
+	if r.active == 0 {
+		links = r.refreshed
+		r.refreshed = nil
+		r.rr = nil
+	}
 	r.mu.Unlock()
+	return closeLinks(links)
+}
 
+func closeLinks(links []*model.Link) error {
 	var errs []error
 	for _, link := range links {
 		if link != nil {
@@ -215,7 +273,6 @@ func (r *refreshingRangeReader) Close() error {
 	}
 	return errors.Join(errs...)
 }
-
 func (r *refreshingRangeReader) buildRangeReader(link *model.Link, baseRangeReader model.RangeReaderIF) (model.RangeReaderIF, error) {
 	// The caller of this range reader (stream.GetRangeReaderFromLink) already
 	// applies link.Concurrency/PartSize around us. Strip them here so we issue
@@ -242,15 +299,31 @@ func (r *refreshingRangeReader) invalidate(gen uint64) {
 
 type refreshOnErrorReadCloser struct {
 	io.ReadCloser
-	onError func()
+	onError func(error)
+	release func()
+	once    sync.Once
+}
+
+func (r *refreshOnErrorReadCloser) releaseOnce() {
+	if r.release != nil {
+		r.once.Do(r.release)
+	}
 }
 
 func (r *refreshOnErrorReadCloser) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
-	if err != nil && !errors.Is(err, io.EOF) {
-		r.onError()
+	if err != nil {
+		if !errors.Is(err, io.EOF) {
+			r.onError(err)
+		}
+		r.releaseOnce()
 	}
 	return n, err
+}
+
+func (r *refreshOnErrorReadCloser) Close() error {
+	r.releaseOnce()
+	return r.ReadCloser.Close()
 }
 
 func linkRefreshDeadline(link *model.Link) (time.Time, bool) {
@@ -259,7 +332,10 @@ func linkRefreshDeadline(link *model.Link) (time.Time, bool) {
 	}
 	ttl := *link.Expiration
 	if ttl <= 0 {
-		return time.Now().Add(-time.Second), true
+		// Non-positive Expiration means "do not cache" in op.Link, not that
+		// the freshly issued URL is already invalid. Fall back to passive
+		// refresh on 401/403/410 or read errors.
+		return time.Time{}, false
 	}
 	margin := time.Minute
 	if ttl/5 < margin {

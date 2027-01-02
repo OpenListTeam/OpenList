@@ -222,7 +222,7 @@ func SharingDown(c *gin.Context) {
 				return
 			}
 		}
-		link, obj, err := op.StreamLink(c.Request.Context(), storage, actualPath, model.LinkArgs{
+		link, obj, err := op.Link(c.Request.Context(), storage, actualPath, model.LinkArgs{
 			Header: c.Request.Header,
 			Type:   c.Query("type"),
 		})

@@ -357,8 +357,11 @@ func NewHttpClient() *http.Client {
 		insecureSkipVerify = conf.Conf.TlsInsecureSkipVerify
 	}
 	transport := &http.Transport{
-		Proxy:           http.ProxyFromEnvironment,
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: insecureSkipVerify},
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&gonet.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   30 * time.Second,
+		ResponseHeaderTimeout: ResponseBodyIdleTimeout,
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: insecureSkipVerify},
 	}
 
 	SetProxyIfConfigured(transport)

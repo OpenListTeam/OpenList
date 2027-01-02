@@ -84,3 +84,66 @@ func TestIdleTimeoutReadCloserCancelsRealHTTPBody(t *testing.T) {
 		t.Fatalf("expected idle timeout error, got %v", err)
 	}
 }
+
+type delayedEOFReader struct {
+	delay time.Duration
+	done  bool
+}
+
+func (r *delayedEOFReader) Read(p []byte) (int, error) {
+	time.Sleep(r.delay)
+	if r.done {
+		return 0, io.EOF
+	}
+	r.done = true
+	return copy(p, "abc"), io.EOF
+}
+
+func (r *delayedEOFReader) Close() error { return nil }
+
+func TestIdleTimeoutReadCloserPreservesEOF(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	rc := newIdleTimeoutReadCloser(ctx, cancel, &delayedEOFReader{delay: 30 * time.Millisecond}, 10*time.Millisecond)
+	defer rc.Close()
+	buf := make([]byte, 8)
+	n, err := rc.Read(buf)
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("expected io.EOF to be preserved, got n=%d err=%v", n, err)
+	}
+	if string(buf[:n]) != "abc" {
+		t.Fatalf("unexpected data %q", buf[:n])
+	}
+}
+
+func TestIdleTimeoutReadCloserPreservesParentCancellation(t *testing.T) {
+	parent, cancelParent := context.WithCancelCause(context.Background())
+	cancelParent(context.Canceled)
+	ctx, cancel := newCancelCauseContext(parent)
+	rc := newIdleTimeoutReadCloser(ctx, cancel, io.NopCloser(&immediateReader{}), time.Second)
+	defer rc.Close()
+	_, err := rc.Read(make([]byte, 4))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected parent cancellation error, got %v", err)
+	}
+	if errors.Is(err, ErrResponseBodyIdleTimeout) {
+		t.Fatalf("parent cancellation must not be reported as idle timeout")
+	}
+}
+
+func TestNewHttpClientHasUpstreamTimeouts(t *testing.T) {
+	client := NewHttpClient()
+	safe, ok := client.Transport.(*safeTransport)
+	if !ok {
+		t.Fatalf("expected *safeTransport, got %T", client.Transport)
+	}
+	tr, ok := safe.base.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", safe.base)
+	}
+	if tr.ResponseHeaderTimeout != ResponseBodyIdleTimeout {
+		t.Fatalf("expected ResponseHeaderTimeout=%v, got %v", ResponseBodyIdleTimeout, tr.ResponseHeaderTimeout)
+	}
+	if tr.TLSHandshakeTimeout == 0 || tr.DialContext == nil {
+		t.Fatalf("expected connection/TLS handshake timeouts to be configured")
+	}
+}
