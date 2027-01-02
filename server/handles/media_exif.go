@@ -158,7 +158,7 @@ func readMediaHead(ctx context.Context, user *model.User, item *model.MediaItem,
 	if length <= 0 || length > limit {
 		length = limit
 	}
-	link, _, err := op.Link(ctx, storage, actualPath, model.LinkArgs{})
+	link, _, err := op.StreamLink(ctx, storage, actualPath, model.LinkArgs{})
 	if err != nil {
 		return nil, err
 	}

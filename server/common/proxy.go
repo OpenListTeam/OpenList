@@ -30,10 +30,8 @@ func Proxy(w http.ResponseWriter, r *http.Request, link *model.Link, file model.
 		if size <= 0 {
 			size = file.GetSize()
 		}
+		r = r.WithContext(context.WithValue(r.Context(), conf.RequestHeaderKey, r.Header))
 		rrf, _ := stream.GetRangeReaderFromLink(size, link)
-		if link.RangeReader == nil {
-			r = r.WithContext(context.WithValue(r.Context(), conf.RequestHeaderKey, r.Header))
-		}
 		return net.ServeHTTP(w, r, file.GetName(), file.ModTime(), size, rrf)
 	}
 
@@ -43,6 +41,7 @@ func Proxy(w http.ResponseWriter, r *http.Request, link *model.Link, file model.
 		if size <= 0 {
 			size = file.GetSize()
 		}
+		r = r.WithContext(context.WithValue(r.Context(), conf.RequestHeaderKey, r.Header))
 		return net.ServeHTTP(w, r, file.GetName(), file.ModTime(), size, link.RangeReader)
 	}
 
