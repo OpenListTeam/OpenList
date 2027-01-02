@@ -371,21 +371,21 @@ func (h *Handler) handleGetHeadPost(w http.ResponseWriter, r *http.Request) (sta
 	return 0, nil
 }
 
-func (h *Handler) checkPreconditions(w http.ResponseWriter, r *http.Request, reqPath string, fi model.Obj, exists bool) (done bool, err error) {
+func (h *Handler) checkPreconditions(w http.ResponseWriter, r *http.Request, reqPath string, fi model.Obj, exists bool) (done bool, status int, err error) {
 	var modTime time.Time
 	if exists {
 		etag, err := findETag(r.Context(), h.LockSystem, reqPath, fi)
 		if err != nil {
-			return false, err
+			return true, http.StatusInternalServerError, err
 		}
 		w.Header().Set("Etag", etag)
 		modTime = fi.ModTime()
 	}
 	if done, _ := net.CheckPreconditions(w, r, modTime, exists); done {
-		return true, nil
+		return true, 0, nil
 	}
 	w.Header().Del("Etag")
-	return false, nil
+	return false, 0, nil
 }
 
 func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status int, err error) {
@@ -433,10 +433,8 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status i
 	if !common.CanWrite(user, parentMeta, parentPath) {
 		return http.StatusForbidden, errs.PermissionDenied
 	}
-	if done, err := h.checkPreconditions(w, r, reqPath, fi, true); err != nil {
-		return http.StatusInternalServerError, err
-	} else if done {
-		return 0, nil
+	if done, status, err := h.checkPreconditions(w, r, reqPath, fi, true); done {
+		return status, err
 	}
 	removeErr, transactionErr := removeResourceWithDeadProps(ctx, reqPath, func() error {
 		return fs.Remove(ctx, reqPath)
@@ -528,10 +526,8 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 	if exists && fi.IsDir() {
 		return http.StatusMethodNotAllowed, nil
 	}
-	if done, err := h.checkPreconditions(w, r, reqPath, fi, exists); err != nil {
-		return http.StatusInternalServerError, err
-	} else if done {
-		return 0, nil
+	if done, status, err := h.checkPreconditions(w, r, reqPath, fi, exists); done {
+		return status, err
 	}
 	fsStream := &stream.FileStream{
 		Obj:      &obj,
