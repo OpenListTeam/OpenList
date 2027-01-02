@@ -253,9 +253,12 @@ func Link(ctx context.Context, storage driver.Driver, path string, args model.Li
 		typeKey += "/" + args.Header.Get("User-Agent")
 	}
 	key := Key(storage, path)
-	if ol, exists := Cache.linkCache.GetType(key, typeKey); exists {
-		if ol.acquire() {
-			return ol.link, ol.obj, nil
+	forceRefresh, _ := ctx.Value(forceLinkRefreshKey).(bool)
+	if !forceRefresh {
+		if ol, exists := Cache.linkCache.GetType(key, typeKey); exists {
+			if ol.acquire() {
+				return ol.link, ol.obj, nil
+			}
 		}
 	}
 

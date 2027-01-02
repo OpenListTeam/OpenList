@@ -292,14 +292,20 @@ func ProcessHeader(origin, override http.Header) http.Header {
 
 // RequestHttp deal with Header properly then send the request
 func RequestHttp(ctx context.Context, httpMethod string, headerOverride http.Header, URL string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, httpMethod, URL, nil)
+	reqCtx, cancel := newCancelCauseContext(ctx)
+	req, err := http.NewRequestWithContext(reqCtx, httpMethod, URL, nil)
 	if err != nil {
+		cancel(err)
 		return nil, err
 	}
 	req.Header = headerOverride
 	res, err := HttpClient().Do(req)
 	if err != nil {
+		cancel(err)
 		return nil, err
+	}
+	if res.Body != nil {
+		res.Body = newIdleTimeoutReadCloser(reqCtx, cancel, res.Body, ResponseBodyIdleTimeout)
 	}
 	// TODO clean header with blocklist or passlist
 	res.Header.Del("set-cookie")
@@ -351,8 +357,11 @@ func NewHttpClient() *http.Client {
 		insecureSkipVerify = conf.Conf.TlsInsecureSkipVerify
 	}
 	transport := &http.Transport{
-		Proxy:           http.ProxyFromEnvironment,
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: insecureSkipVerify},
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&gonet.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   30 * time.Second,
+		ResponseHeaderTimeout: ResponseBodyIdleTimeout,
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: insecureSkipVerify},
 	}
 
 	SetProxyIfConfigured(transport)

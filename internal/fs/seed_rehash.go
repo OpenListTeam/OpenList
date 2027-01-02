@@ -232,7 +232,7 @@ func openSeedSourceStream(ctx context.Context, fullPath string, size int64) (io.
 	if err != nil {
 		return nil, err
 	}
-	link, obj, err := op.Link(ctx, storage, actualPath, model.LinkArgs{})
+	link, obj, err := op.StreamLink(ctx, storage, actualPath, model.LinkArgs{})
 	if err != nil {
 		return nil, fmt.Errorf("storage cannot stream file: %w", err)
 	}

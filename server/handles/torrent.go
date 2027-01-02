@@ -697,7 +697,7 @@ func GenerateTorrentForPath(c *gin.Context) {
 	}
 
 	// 获取文件下载链接
-	link, _, err := op.Link(c.Request.Context(), storage, actualPath, model.LinkArgs{})
+	link, _, err := op.StreamLink(c.Request.Context(), storage, actualPath, model.LinkArgs{})
 	if err != nil {
 		common.ErrorResp(c, fmt.Errorf("failed to get the file link: %w", err), 500)
 		return
@@ -1475,7 +1475,7 @@ func SeedCapabilities(c *gin.Context) {
 			}
 			// Probe whether the storage can be streamed for server-side hashing.
 			streamable := false
-			if link, _, linkErr := op.Link(c.Request.Context(), storage, actualPath, model.LinkArgs{}); linkErr == nil && link != nil {
+			if link, _, linkErr := op.StreamLink(c.Request.Context(), storage, actualPath, model.LinkArgs{}); linkErr == nil && link != nil {
 				if _, rrErr := stream.GetRangeReaderFromLink(obj.GetSize(), link); rrErr == nil {
 					streamable = true
 				}
@@ -1645,7 +1645,7 @@ func rehashSeedFile(c *gin.Context, user *model.User, sourcePath string, pieceSi
 	if obj.GetSize() < 0 || obj.GetSize() > maxTorrentGenFileSize {
 		return out, fmt.Errorf("recalculate file exceeds 1GB limit: %s", sourcePath)
 	}
-	link, _, err := op.Link(c.Request.Context(), storage, actualPath, model.LinkArgs{})
+	link, _, err := op.StreamLink(c.Request.Context(), storage, actualPath, model.LinkArgs{})
 	if err != nil {
 		return out, fmt.Errorf("storage cannot stream %s: %v", sourcePath, err)
 	}

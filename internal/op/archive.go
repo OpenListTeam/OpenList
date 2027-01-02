@@ -60,7 +60,7 @@ func GetArchiveMeta(ctx context.Context, storage driver.Driver, path string, arg
 }
 
 func GetArchiveToolAndStream(ctx context.Context, storage driver.Driver, path string, args model.LinkArgs) (model.Obj, tool.Tool, []*stream.SeekableStream, error) {
-	l, obj, err := Link(ctx, storage, path, args)
+	l, obj, err := StreamLink(ctx, storage, path, args)
 	if err != nil {
 		return nil, nil, nil, errors.WithMessagef(err, "failed get [%s] link", path)
 	}
@@ -113,7 +113,7 @@ func GetArchiveToolAndStream(ctx context.Context, storage driver.Driver, path st
 			continue
 		}
 		p := stdpath.Join(dir, o.GetName())
-		l1, o1, e := Link(ctx, storage, p, args)
+		l1, o1, e := StreamLink(ctx, storage, p, args)
 		if e != nil {
 			err = errors.WithMessagef(e, "failed get [%s] link", p)
 			break
